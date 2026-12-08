@@ -44,6 +44,12 @@ export type Settings = {
   /** ssh:// servers (ids) that keep their own agent instead. */
   "agent.forwardOff": string[];
   "state.lastSession": { server: string; session_id: string } | null;
+  /** Sidebar: projects or one group per server; "" picks projects once there is one. */
+  "sidebar.view": "" | "projects" | "servers";
+  /** Folders "Open project…" looks for git repositories in (empty: ~/code, ~/src, ~/projects, ~/source/repos). */
+  "projects.roots": string[];
+  /** The app-wide key for "Open project…" (shortcuts.ts form). Ctrl+Shift+O, so terminal programs keep Ctrl+O. */
+  "projects.openKey": string;
 };
 
 export const DEFAULT_TERMINAL_FONT = '"Cascadia Mono", "Cascadia Code"';
@@ -75,6 +81,9 @@ export const defaults: Settings = {
   "agent.forward": true,
   "agent.forwardOff": [],
   "state.lastSession": null,
+  "sidebar.view": "",
+  "projects.roots": [],
+  "projects.openKey": "Ctrl+Shift+O",
 };
 
 export const settings: Settings = $state({ ...defaults });

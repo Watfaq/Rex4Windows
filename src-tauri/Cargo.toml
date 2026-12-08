@@ -1,6 +1,6 @@
 [package]
 name = "rex4windows"
-version = "0.1.0"
+version = "0.2.0"
 description = "Unofficial Windows client for the Rex terminal multiplexer"
 authors = ["watfaq contributors"]
 license = "MIT"

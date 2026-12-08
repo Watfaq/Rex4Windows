@@ -253,7 +253,7 @@ fn decode_wsl(b: &[u8]) -> String {
     }
 }
 
-async fn wsl_list(args: &[&str]) -> Vec<String> {
+pub(crate) async fn wsl_list(args: &[&str]) -> Vec<String> {
     match no_window(&mut Command::new("wsl.exe")).args(args).output().await {
         Ok(o) if o.status.success() => decode_wsl(&o.stdout)
             .lines()

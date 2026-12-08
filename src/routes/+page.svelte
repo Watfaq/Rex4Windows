@@ -12,7 +12,7 @@
   import EmptyState from "$lib/ui/EmptyState.svelte";
   import Button from "$lib/ui/Button.svelte";
   import { notify } from "$lib/notify.svelte";
-  import { settings, settingsReady, rememberSession, openSettings } from "$lib/settings.svelte";
+  import { settings, settingsReady, rememberSession, openSettings, setSetting } from "$lib/settings.svelte";
   import { uiScenario } from "$lib/ui/autotest-ui";
   import { rex, leaves, SHELL, type ServerInfo, type Session, type View, type Win, type WslDistro } from "$lib/rex";
   import { status as progs, notify as notifyProg, updateTray } from "$lib/status.svelte";
@@ -93,6 +93,16 @@
   import { resources, usageCapable } from "$lib/usage/resources.svelte";
   import { claude } from "$lib/usage/claude.svelte";
   import { autotestU } from "$lib/usage/autotest-u";
+  // Projects: one folder = one session (src/lib/projects).
+  import OpenProject from "$lib/projects/OpenProject.svelte";
+  import ProjectsSidebar from "$lib/projects/ProjectsSidebar.svelte";
+  import { projects, loadProjects, saveProjects, ensureHost, hostSession, projectOf, type Project, type ProjectHost } from "$lib/projects/registry.svelte";
+  import { baseName, isInside, linuxToLocal, shellOptionsAt, wslFromUnc } from "$lib/projects/paths";
+  import { loadFolders } from "$lib/projects/folders.svelte";
+  import { captureProjectLayout, openProjectLayout } from "$lib/projects/layout";
+  import Segmented from "$lib/ui/Segmented.svelte";
+  import { shortcut } from "$lib/shortcuts";
+  import { autotestP } from "$lib/autotestP";
   let clientRequests = $state<ClientRequests>();
   let multiRun = $state<MultiRun>();
   const nav = new FocusNav({
@@ -515,6 +525,7 @@
   }
   const newTab = (options: Record<string, unknown> = {}) => {
     tabMenu = false;
+    options = withProjectDir(options);
     const distro = (options as { wslDistro?: string }).wslDistro;
     const { wslDistro: _, ...opts } = options as Record<string, unknown> & { wslDistro?: string };
     return withWsl(distro, () => act("session.new_window", { layout: shellBlock(opts), focus: true }));
@@ -533,6 +544,7 @@
     return {};
   }
   const split = (direction: "horizontal" | "vertical", options: Record<string, unknown> = likeFocused()) => {
+    options = withProjectDir(options);
     const distro = (options as { wslDistro?: string }).wslDistro;
     const { wslDistro: _, ...opts } = options as Record<string, unknown> & { wslDistro?: string };
     return withWsl(distro, () =>
@@ -545,7 +557,8 @@
         focus: true,
       }),
     );
-  };  const closePane = () =>
+  };
+  const closePane = () =>
     activeWindow?.focused_block_id && act("block.close", { block_id: activeWindow.focused_block_id, undoable: true });
   // Closing the last tab ends the session (setting), since Rex would keep it empty.
   const closeTab = (w: Win) => {
@@ -564,6 +577,104 @@
   const zoomPane = () =>
     activeWindow?.focused_block_id && act("session.zoom_block", { block_id: activeWindow.focused_block_id });
 
+  // ---------------------------------------------------------------- projects
+  let openProjectDlg = $state<OpenProject>();
+  let openProjectOpen = $state(false);
+  $effect(() => {
+    loadProjects().catch((e) => (status = `Projects: ${e}`));
+  });
+  // Where sessions' terminals work, so sessions in a project's folder show under it.
+  $effect(() => {
+    if (!projects.list.length) return;
+    for (const srv of servers) {
+      const list = sessions[srv.id];
+      const kind = srv.kind;
+      if (list?.length) untrack(() => loadFolders(srv.id, kind, list));
+    }
+  });
+  /** Projects view once there is a project, unless the user picked a view. */
+  const sidebarView = $derived(settings["sidebar.view"] || (projects.list.length ? "projects" : "servers"));
+  /** The project the open session belongs to. */
+  const projectHere = $derived(current ? projectOf(current.server, current.session_id, sessions[current.server] ?? []) : null);
+  /** A pane's folder: the one its foreground program reported, else that program's own. */
+  function paneDir(server: string, session: string, block: string): string | undefined {
+    const i = procs.get(server, session, block);
+    if (i?.pwd && (!i.fg || i.pwd.pid === i.fg.pid)) return i.pwd.path;
+    return i?.fg?.cwd ?? i?.child?.cwd;
+  }
+  /** Where a new tab or split of a project's session starts: the focused pane's folder when it is inside the project, else the project root. */
+  function projectDir(): string | null {
+    const ph = projectHere;
+    if (!ph || !current) return null;
+    const b = activeWindow?.focused_block_id;
+    let dir = b ? paneDir(current.server, current.session_id, b) : undefined;
+    const root = ph.host.path;
+    // A WSL pane on This PC reports Linux folders: as This PC sees them (in its distro, or /mnt/c as C:\).
+    if (dir?.startsWith("/") && servers.find((s) => s.id === current!.server)?.kind === "local")
+      dir = linuxToLocal(dir, wslDistroOf(b!) ?? wslFromUnc(root)?.distro) ?? undefined;
+    if (dir && isInside(dir, root)) return dir;
+    return root;
+  }
+  /** New shells in a project's session start in the project, unless told where or what to run. */
+  function withProjectDir(options: Record<string, unknown>): Record<string, unknown> {
+    if (options.cwd || options.command) return options;
+    const dir = projectDir();
+    return dir ? { ...shellOptionsAt(dir), ...options } : options;
+  }
+  /** Open a project folder: focus its session, or create one named after the folder that starts there (with the project's saved layout, if any). */
+  async function openProject(server: string, path: string, into?: Project): Promise<string | undefined> {
+    await loadProjects();
+    // As the server takes it: on This PC a Linux path is a WSL folder, on WSL C:\x is /mnt/c/x.
+    try {
+      path = await invoke<string>("rex_projects_resolve", { server, path });
+    } catch (e) {
+      status = `Open project: ${e}`;
+      return;
+    }
+    const { project, host } = ensureHost(server, path, into);
+    try {
+      await refreshSessions(server);
+      await loadFolders(server, servers.find((s) => s.id === server)?.kind ?? "", sessions[server] ?? []);
+      let s = hostSession(host, sessions[server] ?? []);
+      if (!s) {
+        const label = baseName(host.path);
+        const unc = wslFromUnc(host.path);
+        let sid: string;
+        if (project.layout) {
+          const r = await openProjectLayout(server, host.path, project.layout, label);
+          sid = r.session_id;
+          if (unc) for (const b of r.blocks) wsl.byBlock[b] = unc.distro;
+        } else {
+          const { wslDistro: _, ...opts } = shellOptionsAt(host.path) as Record<string, unknown> & { wslDistro?: string };
+          const r = await rex.call(server, "session.create", { label, initial_windows: [{ layout: shellBlock(opts) }] });
+          sid = r.session_id;
+          if (unc) for (const w of r.initial_windows ?? []) for (const b of w.block_ids ?? []) wsl.byBlock[b] = unc.distro;
+        }
+        await refreshSessions(server);
+        s = sessions[server]?.find((x) => x.session_id === sid) ?? { session_id: sid, label };
+      }
+      host.session_id = s.session_id;
+      project.lastOpened = Date.now();
+      await saveProjects();
+      await openSession(server, s);
+      return s.session_id;
+    } catch (e) {
+      await saveProjects().catch(() => {});
+      status = `Open project: ${e}`;
+    }
+  }
+  const openProjectHost = (_p: Project, h: ProjectHost) => openProject(h.server, h.path);
+  /** Save the open session's tabs and splits as its project's layout, used when the session is created again. */
+  async function saveProjectLayout() {
+    const ph = projectHere;
+    if (!ph || !current) throw new Error("this session isn't a project's");
+    ph.project.layout = await captureProjectLayout(current.server, current.session_id, ph.host.path, ph.project.name);
+    await saveProjects();
+    notify(`Saved the layout of "${ph.project.name}"`, "success");
+  }
+  const revealHost = (h: ProjectHost) => invoke("rex_projects_reveal", { server: h.server, path: h.path }).catch((e) => (status = `Reveal: ${e}`));
+  const showOpenProject = (p: Project | null = null) => openProjectDlg?.show(p);
+
   // The client's own actions, for the command palette (Ctrl+Shift+P).
   const focusedPane = () => (activeWindow?.focused_block_id ? panes[activeWindow.focused_block_id] : undefined);
   const paneAct = (f: (p: TerminalPane) => unknown) => () => {
@@ -575,6 +686,16 @@
     const srv = current?.server ?? servers.find((s) => s.status === "connected")?.id;
     const a: ClientAction[] = [
       { name: "session.new", title: "New Session", category: "Session", run: () => srv && newSession(srv) },
+      { name: "project.open", title: "Open Project…", category: "Project", keywords: "folder repository git recent", run: () => showOpenProject() },
+      sidebarView === "projects"
+        ? { name: "sidebar.servers", title: "Sidebar: Show Sessions by Server", category: "View", keywords: "projects", run: () => setSetting("sidebar.view", "servers") }
+        : { name: "sidebar.projects", title: "Sidebar: Show Projects", category: "View", keywords: "servers folders", run: () => setSetting("sidebar.view", "projects") },
+      ...(projectHere
+        ? [
+            { name: "project.save_layout", title: "Save Layout for This Project", category: "Project", keywords: "template workspace tabs splits", run: saveProjectLayout },
+            { name: "project.another_host", title: "Open This Project on Another Host…", category: "Project", run: () => showOpenProject(projectHere!.project) },
+          ]
+        : []),
       { name: "agents.show", title: "Show Agent Dashboard", category: "View", keywords: "ai programs status waiting failed working", run: () => (dashOpen = true) },
       { name: "resume.show", title: "Show Program Resume", category: "Server", keywords: "restart trust rules", run: () => (resumeFor = servers.find((s) => s.id === srv) ?? null) },
       ...gActions({ server: srv, current, focused: activeWindow?.focused_block_id ?? null, side: (t) => (side = t), templates: () => (templatesOpen = true), park: parkPane, opened: openCreated }),
@@ -707,6 +828,15 @@
         clientId: () => clientIds.local ?? "", panes: () => panes, act, sleep, refreshSessions, openSession,
         openDash: () => (dashOpen = true), dashOpen: () => dashOpen,
         split, wslShell, distros: () => distros.map((d) => d.name),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("p-")) {
+      await autotestP(name, report, {
+        openProject, newTab: () => newTab(), split, act, sleep, refreshSessions, openSession,
+        current: () => current, view: () => view, activeWindow: () => activeWindow, sessions: () => sessions,
+        dialog: () => openProjectDlg!, saveLayout: saveProjectLayout, projectHere: () => projectHere,
       }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
@@ -879,6 +1009,15 @@
         await connectNew();
       }),
     ];
+    let offOpen = () => {};
+    // Rebindable in Settings; re-registered when it changes.
+    $effect.root(() => {
+      $effect(() => {
+        const k = settings["projects.openKey"] || "Ctrl+Shift+O";
+        offOpen();
+        offOpen = shortcut(k, () => showOpenProject());
+      });
+    });
     (async () => {
       inAutotest = !!(await invoke("rex_autotest"));
       resources.start(() => servers, inAutotest);
@@ -888,7 +1027,10 @@
       await restoreLast();
       await autotest();
     })();
-    return () => un.forEach((p) => p.then((f) => f()));
+    return () => {
+      offOpen();
+      un.forEach((p) => p.then((f) => f()));
+    };
   });
 </script>
 
@@ -908,9 +1050,69 @@
   </div>
 {/if}
 
+{#snippet sessionRow(srv: ServerInfo, s: Session)}
+  <li data-drop="session" data-id={s.session_id} data-server={srv.id}>
+    {#if renaming === `${srv.id}|${s.session_id}`}
+      <EditableLabel
+        value={s.label}
+        editing={true}
+        ondone={() => (renaming = null)}
+        onsave={(label) => renameSession(srv.id, s.session_id, label)}
+      />
+    {:else}
+      <button
+        class="sess"
+        class:active={current?.server === srv.id && current?.session_id === s.session_id}
+        onclick={() => openSession(srv.id, s)}
+        ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
+        oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
+        title="{s.session_id} · double-click to rename · right-click for more"
+        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span><ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
+      >
+      <Menu
+        items={[
+          { label: "Open", icon: "terminal", run: () => openSession(srv.id, s) },
+          { label: "Rename", icon: "edit", run: () => (renaming = `${srv.id}|${s.session_id}`) },
+          "sep",
+          { label: "End session…", icon: "power", danger: true, run: () => endSession({ server: srv.id, session_id: s.session_id }) },
+        ]}
+        open={sessMenu === `${srv.id}|${s.session_id}`}
+        onclose={() => (sessMenu = null)}
+        align="left"
+        label="Session"
+      />
+    {/if}
+  </li>
+{/snippet}
+
 <div class="app">
   <aside>
     <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.svg" alt="" draggable="false" />Rex</div>
+    {#if projects.list.length || sidebarView === "projects"}
+      <div class="view-toggle">
+        <Segmented
+          label="Sidebar"
+          value={sidebarView}
+          options={[
+            { value: "projects", label: "Projects", icon: "folder" },
+            { value: "servers", label: "Servers", icon: "servers" },
+          ]}
+          onchange={(v) => setSetting("sidebar.view", v)}
+        />
+      </div>
+    {/if}
+    {#if sidebarView === "projects"}
+      <ProjectsSidebar
+        {servers}
+        {sessions}
+        {current}
+        {sessionRow}
+        onopen={openProjectHost}
+        onopenproject={() => showOpenProject()}
+        onanotherhost={(p) => showOpenProject(p)}
+        onreveal={revealHost}
+      />
+    {:else}
     {#each servers as srv (srv.id)}
       <section data-drop-server={srv.id}>
         <header>
@@ -936,44 +1138,14 @@
         {#if srv.status === "disconnected" && srv.error}<div class="dim err" title={srv.error}>{srv.error}</div>{/if}
         <ul>
           {#each sessions[srv.id] ?? [] as s (s.session_id)}
-            <li data-drop="session" data-id={s.session_id} data-server={srv.id}>
-              {#if renaming === `${srv.id}|${s.session_id}`}
-                <EditableLabel
-                  value={s.label}
-                  editing={true}
-                  ondone={() => (renaming = null)}
-                  onsave={(label) => renameSession(srv.id, s.session_id, label)}
-                />
-              {:else}
-                <button
-                  class="sess"
-                  class:active={current?.server === srv.id && current?.session_id === s.session_id}
-                  onclick={() => openSession(srv.id, s)}
-                  ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
-                  oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
-                  title="{s.session_id} · double-click to rename · right-click for more"
-                  ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span><ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
-                >
-                <Menu
-                  items={[
-                    { label: "Open", icon: "terminal", run: () => openSession(srv.id, s) },
-                    { label: "Rename", icon: "edit", run: () => (renaming = `${srv.id}|${s.session_id}`) },
-                    "sep",
-                    { label: "End session…", icon: "power", danger: true, run: () => endSession({ server: srv.id, session_id: s.session_id }) },
-                  ]}
-                  open={sessMenu === `${srv.id}|${s.session_id}`}
-                  onclose={() => (sessMenu = null)}
-                  align="left"
-                  label="Session"
-                />
-              {/if}
-            </li>
+            {@render sessionRow(srv, s)}
           {:else}
             {#if srv.status === "connected"}<li class="dim">No sessions</li>{/if}
           {/each}
         </ul>
       </section>
     {/each}
+    {/if}
     <span class="grow"></span>
     {#if adding}
       <form class="add" onsubmit={addServer}>
@@ -991,6 +1163,7 @@
     <div class="bottom">
       {#if !adding}<Button variant="subtle" icon="add" onclick={() => (adding = true)}>Add server</Button>{/if}
       <span class="grow"></span>
+      <IconButton icon="folder" label="Open project… ({settings['projects.openKey'] || 'Ctrl+Shift+O'})" onclick={() => showOpenProject()} />
       <span class="agents-btn">
         <IconButton icon="agents" label="Agents: what every program is doing" onclick={() => (dashOpen = true)} />
         {#if progs.entries().some((e) => e.status.state === "waiting" || e.status.state === "failed")}<ProgDot
@@ -1239,6 +1412,13 @@
   currentLabel={current ? sessionLabel(current.server, current.session_id) : ""}
   onopened={openCreated}
 />
+<OpenProject
+  bind:this={openProjectDlg}
+  bind:open={openProjectOpen}
+  {servers}
+  defaultServer={current?.server ?? "local"}
+  onopen={openProject}
+/>
 <ClientRequests bind:this={clientRequests} servers={() => servers} />
 <MultiRun bind:this={multiRun} {servers} />
 {#if resumeFor}
@@ -1399,6 +1579,17 @@
     -webkit-line-clamp: 3;
     line-clamp: 3;
     overflow: hidden;
+  }
+  .view-toggle {
+    display: flex;
+    padding: 0 0 var(--sp-2) var(--sp-2);
+  }
+  .view-toggle :global(.seg) {
+    flex: 1;
+  }
+  .view-toggle :global(.seg button) {
+    flex: 1;
+    justify-content: center;
   }
   .bottom {
     display: flex;

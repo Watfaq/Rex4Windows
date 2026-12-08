@@ -31,6 +31,14 @@ terminals you leave running on a server are one click away from a Windows deskto
 - **Several servers at once.** This PC (named pipe), WSL distros, `ssh://user@host` (key login,
   the same way the `rex` CLI does it) and `http(s)://host:port`, each with its own sessions in
   the sidebar.
+- **Projects.** One folder = one session, like Orca: Ctrl+Shift+O opens a recent folder, a git
+  repo found under `~/code`, `~/src`, `~/projects` or `~/source/repos` (on This PC, in your
+  running WSL distros, or on an SSH server), or any folder. New tabs and splits start in the
+  project; a project can keep its own layout and live on several hosts. Sessions already working
+  in a project's folder show under it; everything else is under "Other".
+- **WSL without the friction.** WSL repos open as WSL shells in that folder; type `/home/you/x`
+  and it opens in your default distro, `/mnt/c/x` is `C:\x` (and `C:\x` is `/mnt/c/x` on a WSL
+  server). WSL tabs get your SSH agent, and pasted screenshots arrive as paths WSL can read.
 - **Agent dashboard.** Programs that report their status with Rex's OSC 7501 sequence (coding
   agents, builds, test runners) show as working, waiting for you, done or failed, on every server.
   Click a row to jump to its pane; a toast and the tray tell you when something waits.

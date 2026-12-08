@@ -16,6 +16,7 @@
     DEFAULT_CJK_FONT,
   } from "../settings.svelte";
   import { terminalTheme } from "../terminalTheme";
+  import { keyOf } from "../shortcuts";
   import Dialog from "./Dialog.svelte";
   import Button from "./Button.svelte";
   import Icon from "./Icon.svelte";
@@ -264,6 +265,38 @@
       />
     {/snippet}
     {@render row("warning", "A program failed or a server dropped", "", failCtl)}
+  </div>
+
+  <h3>Projects</h3>
+  <div class="group">
+    {#snippet rootsCtl()}
+      <input
+        class="text"
+        value={settings["projects.roots"].join("; ")}
+        placeholder="~/code; ~/src; ~/projects; ~/source/repos"
+        spellcheck="false"
+        aria-label="Project folders"
+        onchange={(e) => setSetting("projects.roots", e.currentTarget.value.split(";").map((x) => x.trim()).filter(Boolean))}
+      />
+    {/snippet}
+    {@render row("folder", "Where to look for git repositories", "Separate with ; · two levels deep, on each server · empty: the defaults", rootsCtl)}
+    {#snippet openKeyCtl()}
+      <input
+        class="text key"
+        readonly
+        value={settings["projects.openKey"] || "Ctrl+Shift+O"}
+        aria-label="Open project shortcut"
+        data-open-key
+        onkeydown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+          if (e.key === "Escape" || e.key === "Backspace") return setSetting("projects.openKey", "Ctrl+Shift+O");
+          setSetting("projects.openKey", keyOf(e));
+        }}
+      />
+    {/snippet}
+    {@render row("keyboard", "Open project shortcut", "Click and press the keys · Backspace: back to Ctrl+Shift+O", openKeyCtl)}
   </div>
 
   <h3>Startup</h3>

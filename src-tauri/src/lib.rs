@@ -6,6 +6,7 @@ pub mod clip;
 pub mod discovery;
 pub mod local;
 pub mod migrate;
+pub mod projects;
 pub mod rex;
 pub mod server;
 pub mod tray;
@@ -474,6 +475,13 @@ pub fn run() {
             workspace::rex_templates_save,
             workspace::rex_download_dir,
             workspace::rex_open_url,
+            projects::rex_projects_load,
+            projects::rex_projects_save,
+            projects::rex_projects_scan,
+            projects::rex_projects_default_roots,
+            projects::rex_projects_list_dir,
+            projects::rex_projects_reveal,
+            projects::rex_projects_resolve,
             broadcast::rex_broadcast_input,
             broadcast::rex_broadcast_stop,
             usage::usage_resources,

@@ -1,6 +1,6 @@
 # Self-tests
 
-Rex4Windows has no unit tests for the UI; instead the app drives itself. With `REX4W_AUTOTEST=<name>` set, it runs a scripted scenario on start, prints `AUTOTEST {...}` lines on stdout and leaves the window off-screen, out of the taskbar and unable to take focus. Self-tests also use their own WebView2 profile and never read or write your saved servers, settings or templates (`REX4W_SERVERS_FILE` / `REX4W_TEMPLATES_FILE` / `REX4W_DOWNLOAD_DIR` override where they go).
+Rex4Windows has no unit tests for the UI; instead the app drives itself. With `REX4W_AUTOTEST=<name>` set, it runs a scripted scenario on start, prints `AUTOTEST {...}` lines on stdout and leaves the window off-screen, out of the taskbar and unable to take focus. Self-tests also use their own WebView2 profile and never read or write your saved servers, settings or templates (`REX4W_SERVERS_FILE` / `REX4W_TEMPLATES_FILE` / `REX4W_PROJECTS_FILE` / `REX4W_DOWNLOAD_DIR` override where they go).
 
 Always point a self-test at a **throwaway server** (`REX_PIPE`), never at the one you work in.
 
@@ -56,4 +56,5 @@ $env:REX_PIPE='\\.\pipe\rex4w-test-f'; $env:REX4W_AUTOTEST='f-all'
 Start-Process -WindowStyle Hidden src-tauri\target\debug\rex4windows.exe -RedirectStandardOutput out.txt -RedirectStandardError err.txt
 ```
 
+- `p-all`: projects (`autotestP.ts`): the repo scan, Ctrl+Shift+O (Ctrl+O left to the terminal, a rebound key) and the dialog, opening a folder (session named after it, shell in the root), opening again, a session found by its label, new tabs and splits in the project, the Projects sidebar (OS icon, status dot, "Other", several hosts), the saved layout re-applied, remove/rename, the registry file round trip, sessions put into a project by the folder they work in, typed paths, and (with `-Wsl <distro>`, default Debian when it is running) a WSL project on This PC: a fake repository under that distro's `/tmp` found by the scan, opened from its Linux path as a `wsl.exe --cd` shell, and a WSL session made by hand joining it by the folder its prompt reports (nothing is typed into the WSL shell). `scripts\run-p.ps1` does it all: a throwaway server on `\\.\pipe\rex4w-test-p`, a temp registry (`REX4W_PROJECTS_FILE`) and a temp tree of fake repositories as the roots (`REX4W_PROJECT_ROOTS`, `;`-separated), hidden window, everything removed afterwards.
 - `ui:<theme>:<what>[:solid]`: puts the UI in a state worth a screenshot (`empty`, `session`, `settings`, `toast`, `cjk`, `menu`). The `demo*` variants build the fake sessions used for the README images; `scripts/readme-images/capture.ps1` runs them end to end (three throwaway servers, hidden window, PrintWindow captures) and `make-gif.mjs` turns recorded frames into `docs/images/demo.gif`.
