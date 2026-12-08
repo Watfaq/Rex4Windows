@@ -1,0 +1,1678 @@
+<script lang="ts">
+  import { onMount, tick, untrack } from "svelte";
+  import { closeAll as closePopovers } from "$lib/ui/popover.svelte";
+  import { invoke } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
+  import TerminalPane from "$lib/TerminalPane.svelte";
+  import Icon from "$lib/ui/Icon.svelte";
+  import KindIcon from "$lib/ui/KindIcon.svelte";
+  import { serverKind, sessionKind, blockKind, wsl, isWslPane, wslDistroOf } from "$lib/progKinds.svelte";
+  import IconButton from "$lib/ui/IconButton.svelte";
+  import StatusDot from "$lib/ui/StatusDot.svelte";
+  import EmptyState from "$lib/ui/EmptyState.svelte";
+  import Button from "$lib/ui/Button.svelte";
+  import { notify } from "$lib/notify.svelte";
+  import { settings, settingsReady, rememberSession, openSettings } from "$lib/settings.svelte";
+  import { uiScenario } from "$lib/ui/autotest-ui";
+  import { rex, leaves, SHELL, type ServerInfo, type Session, type View, type Win, type WslDistro } from "$lib/rex";
+  import { status as progs, notify as notifyProg, updateTray } from "$lib/status.svelte";
+  import ProgDot from "$lib/StatusDot.svelte";
+  import EditableLabel from "$lib/EditableLabel.svelte";
+  import PaneHeader from "$lib/PaneHeader.svelte";
+  import MruSwitcher, { type Place } from "$lib/MruSwitcher.svelte";
+  import { drag, startDrag, type DragItem, type DropTarget } from "$lib/drag.svelte";
+  import { Moves, blocksOf } from "$lib/moves";
+  import { autotestA } from "$lib/autotest-a";
+  import { autotestH } from "$lib/autotest-h";
+  import CommandPalette, { type ClientAction } from "$lib/CommandPalette.svelte";
+  import ResumePanel from "$lib/ResumePanel.svelte";
+  import { featureTests } from "$lib/autotestC";
+  import ServerPanel from "$lib/ServerPanel.svelte";
+  import type { PanelTab } from "$lib/tools";
+  import FileDrop from "$lib/FileDrop.svelte";
+  import { runPanelAutotest } from "$lib/panelAutotest";
+  // Agent dashboard, smart titles, attached clients, theme sync (feat-e).
+  import AgentDashboard from "$lib/AgentDashboard.svelte";
+  import ClientsButton from "$lib/ClientsButton.svelte";
+  import OwnerBadge from "$lib/OwnerBadge.svelte";
+  import ThemeSync from "$lib/ThemeSync.svelte";
+  import { clipboardEvent } from "$lib/termclip";
+  import { procs, isDefaultBlockLabel, isDefaultWindowLabel } from "$lib/procinfo.svelte";
+  import { clients } from "$lib/clients.svelte";
+  import { autotestE } from "$lib/autotestE";
+  let dashOpen = $state(false);
+  let inAutotest = $state(false);
+  // Templates, remote files, port discovery, pane drawer (src/lib/g).
+  import SidePanel, { type SideTab } from "$lib/g/SidePanel.svelte";
+  import TemplatesDialog from "$lib/g/TemplatesDialog.svelte";
+  import { gActions, runAutotestG } from "$lib/g/page";
+  import { startPortWatch } from "$lib/g/ports.svelte";
+  import { park } from "$lib/g/drawer";
+  let side = $state<SideTab | null>(null);
+  import Menu, { type MenuItem } from "$lib/ui/Menu.svelte";
+  import WindowControls from "$lib/ui/WindowControls.svelte";
+  let moreOpen = $state(false);
+  // The sidebar session whose right-click menu is open ("server|session_id").
+  let sessMenu = $state<string | null>(null);
+  let navTools = $state<NavTools>();
+  let clientsBtn = $state<ClientsButton>();
+  /** The title bar's "⋯" menu: everything that doesn't need a standing button. */
+  const moreItems = (): MenuItem[] => {
+    const zoomed = !!activeWindow?.zoomed_block_id || !!activeWindow?.tiled_zoomed_block_id;
+    return [
+      { label: "Back", icon: "arrow-left", keys: "Ctrl+Alt+←", disabled: !nav.canBack, run: () => nav.back() },
+      { label: "Forward", icon: "arrow-right", keys: "Ctrl+Alt+→", disabled: !nav.canForward, run: () => nav.forward() },
+      "sep",
+      { label: zoomed ? "Unzoom pane" : "Zoom pane", icon: "zoom", run: zoomPane },
+      { label: "Close pane", icon: "pane-close", run: closePane },
+      { label: "Reopen closed", icon: "history", keys: "Ctrl+Shift+T", run: undoClose },
+      "sep",
+      { label: "Broadcast input…", icon: "broadcast", run: () => navTools?.openBroadcast() },
+      { label: "Attached clients…", icon: "people", run: () => clientsBtn?.show() },
+      { label: "Agents", icon: "agents", run: () => (dashOpen = true) },
+      "sep",
+      { label: "Settings", icon: "settings", keys: "Ctrl+,", run: openSettings },
+      { label: "End session…", icon: "power", danger: true, run: endSession },
+    ];
+  };
+  let templatesOpen = $state(false);
+  let templatesDlg = $state<TemplatesDialog>();
+  // Prompts, broadcast input, focus back/forward, cross-host actions.
+  import ClientRequests from "$lib/ClientRequests.svelte";
+  import MultiRun from "$lib/MultiRun.svelte";
+  import NavTools from "$lib/NavTools.svelte";
+  import BroadcastToggle from "$lib/BroadcastToggle.svelte";
+  import { FocusNav } from "$lib/focusNav.svelte";
+  import { broadcastAll, stopBroadcast, toggleBroadcast, pruneBroadcast } from "$lib/broadcast.svelte";
+  import { crossServers } from "$lib/orchestrate";
+  import { autotestF } from "$lib/autotestF";
+  import ServerMeter from "$lib/usage/ServerMeter.svelte";
+  import AccountMeter from "$lib/usage/AccountMeter.svelte";
+  import { agent } from "$lib/agent.svelte";
+  import PaneUsage from "$lib/usage/PaneUsage.svelte";
+  import { resources, usageCapable } from "$lib/usage/resources.svelte";
+  import { claude } from "$lib/usage/claude.svelte";
+  import { autotestU } from "$lib/usage/autotest-u";
+  let clientRequests = $state<ClientRequests>();
+  let multiRun = $state<MultiRun>();
+  const nav = new FocusNav({
+    server: () => current?.server ?? null,
+    origin: () =>
+      current && activeWindow ? { session_id: current.session_id, window_id: activeWindow.window_id, block_id: activeWindow.focused_block_id } : null,
+    onjump: (server, p) => jumpTo(server, p),
+  });
+  const tabTerminals = () => (activeWindow ? blocksOf(activeWindow).filter((b) => terminalBlocks.has(b)) : []);
+  $effect(() => {
+    if (current && view) pruneBroadcast(current.server, current.session_id, new Set((view.windows ?? []).flatMap((w) => blocksOf(w))));
+  });
+  const featureFActions = (): ClientAction[] => [
+    { name: "focus.back", title: "Go Back (focus history)", category: "Navigate", keywords: "previous recent", run: () => nav.back() },
+    { name: "focus.forward", title: "Go Forward (focus history)", category: "Navigate", keywords: "next recent", run: () => nav.forward() },
+    { name: "servers.run_action", title: "Run Action on Several Servers…", category: "Server", keywords: "orchestrate multi host broadcast", run: () => multiRun?.show() },
+    ...(current
+      ? [
+          { name: "broadcast.tab", title: "Broadcast Input to All Panes in Tab", category: "Pane", keywords: "sync type multiple", run: () => broadcastAll(current!.server, current!.session_id, tabTerminals()) },
+          { name: "broadcast.toggle", title: "Broadcast Input: Add/Remove This Pane", category: "Pane", keywords: "sync type multiple", run: () => activeWindow?.focused_block_id && toggleBroadcast(current!.server, current!.session_id, activeWindow.focused_block_id) },
+          { name: "broadcast.stop", title: "Stop Broadcasting Input", category: "Pane", keywords: "sync off", run: stopBroadcast },
+        ]
+      : []),
+  ];
+  /** The per-server panel (status, forwards, files, hosts, pairing). */
+  let panel = $state<{ server: string; tab: PanelTab; files: string[] } | null>(null);
+  const openPanel = (server: string | null, tab: string = "status", files: string[] = []) =>
+    (panel = server ? { server, tab: tab as PanelTab, files } : null);
+
+  let servers = $state<ServerInfo[]>([]);
+  let sessions = $state<Record<string, Session[]>>({});
+  let versions = $state<Record<string, string>>({});
+  let clientIds = $state<Record<string, string>>({});
+  let current = $state<{ server: string; session_id: string } | null>(null);
+  let view = $state<View | null>(null);
+  // Switching tab or session closes any open menu or flyout.
+  const switchKey = $derived(`${current?.server}|${current?.session_id}|${view?.active_window_id}`);
+  $effect(() => {
+    switchKey;
+    untrack(closePopovers);
+  });
+  let status = $state("");
+  /** Bumped to remount every pane (after a reconnect that lost the client). */
+  let epoch = $state(0);
+  let panes: Record<string, TerminalPane> = {};
+  let distros = $state<WslDistro[]>([]);
+  let tabMenu = $state(false);
+  let adding = $state(false);
+  let newLabel = $state("");
+  let newAddress = $state("");
+  const tried = new Set<string>();
+  let palette = $state<CommandPalette>();
+  let resumePanel = $state<ResumePanel>();
+  let resumeFor = $state<ServerInfo | null>(null);
+
+  // Program status, undo close, MRU switching, renames, moves.
+  /** What is being renamed inline: `server|session` or a window ID. */
+  let renaming = $state<string | null>(null);
+  let trayReport = $state<unknown>(null);
+  let lastCloser = "local";
+  const sessionLabel = (server: string, sid: string) =>
+    sessions[server]?.find((s) => s.session_id === sid)?.label ?? sid.slice(-6);
+  const viewBlock = (block: string) =>
+    view?.windows?.flatMap((w) => w.layers.flatMap((l) => l.blocks ?? [])).find((b) => b.block_id === block);
+  /** The user's label, else "program — cwd", else the server's default label. */
+  const blockLabel = (block: string) => {
+    const b = viewBlock(block);
+    if (b?.label && !isDefaultBlockLabel(b)) return b.label;
+    return (current && procs.title(current.server, current.session_id, block)) || b?.label || block.slice(-6);
+  };
+  const tabTitle = (w: Win) => {
+    if (!isDefaultWindowLabel(w)) return w.label!;
+    const b = w.focused_block_id ?? blocksOf(w)[0];
+    return b ? blockLabel(b) : w.label || "Window";
+  };
+  const isRoot = (block: string) => !!current && procs.isRoot(current.server, current.session_id, block);
+  const owners = $derived(
+    Object.fromEntries(
+      (view?.windows ?? []).flatMap((w) => w.layers.flatMap((l) => l.blocks ?? [])).filter((b) => b.owner).map((b) => [b.block_id, b.owner!]),
+    ) as Record<string, string>,
+  );
+  // Process info for every block in the view (process_changed keeps it fresh).
+  $effect(() => {
+    const c = current;
+    if (c) for (const b of terminalBlocks) procs.ensure(c.server, c.session_id, b);
+  });
+  /** Show a pane anywhere: switch server/session, then focus the block (and its tab). */
+  async function goToBlock(server: string, session_id: string, block_id: string) {
+    await jumpTo(server, { session_id });
+    await rex.call(server, "session.focus_block", { session_id, block_id }).catch((e) => (status = `Focus: ${e}`));
+  }
+  const describe = (server: string, sid: string, block: string) => ({
+    session: sessionLabel(server, sid),
+    block:
+      current?.server === server && current.session_id === sid
+        ? blockLabel(block)
+        : (progs.labels[`${server}|${sid}|${block}`] ?? block.slice(-6)),
+  });
+  progs.onAlert = (server, sid, block, st) => {
+    const d = describe(server, sid, block);
+    const what = st.app ? `${st.app} in ${d.block}` : d.block;
+    notifyProg(st.state === "waiting" ? "Waiting for input" : "Program failed", `${what} (${d.session})${st.detail ? ` — ${st.detail}` : ""}`);
+  };
+  startPortWatch({ describe, kindOf: (id) => servers.find((s) => s.id === id)?.kind ?? "" });
+  const parkPane = (block: string) => current && park(current.server, current.session_id, block).catch((e) => (status = `Park: ${e}`));
+  $effect(() => {
+    void JSON.stringify(progs.blocks);
+    void JSON.stringify(sessions);
+    const t = setTimeout(() => updateTray(describe).then((r) => (trayReport = r), () => {}), 150);
+    return () => clearTimeout(t);
+  });
+
+  const activeWindow = $derived<Win | null>(
+    view?.windows?.find((w) => w.window_id === view?.active_window_id) ?? view?.windows?.[0] ?? null,
+  );
+
+  type Placed = { block_id: string; rect: [number, number, number, number]; z: number; hidden: boolean };
+  const placed = $derived.by<Placed[]>(() => (activeWindow ? placeWindow(activeWindow) : []));
+  /** Every window's panes. All stay mounted (terminal and data stream kept),
+   * and the ones in other tabs are only hidden, so switching tabs is instant. */
+  const placedAll = $derived.by(() =>
+    (view?.windows ?? []).flatMap((w) => {
+      const active = w.window_id === activeWindow?.window_id;
+      return (active ? placed : placeWindow(w)).map((p) => ({ ...p, active }));
+    }),
+  );
+  function placeWindow(w: Win): Placed[] {
+    const zoom = w.zoomed_block_id ?? w.tiled_zoomed_block_id ?? null;
+    const out: Placed[] = [];
+    w.layers.forEach((layer, i) => {
+      if (layer.state === "minimized") return;
+      for (const l of leaves(layer.layout)) {
+        const isZoom = zoom === l.block_id;
+        out.push({
+          block_id: l.block_id,
+          rect: isZoom ? [0, 0, 1, 1] : l.rect,
+          z: isZoom ? 100 : i,
+          hidden: !!zoom && !isZoom && layer.kind === "tiled",
+        });
+      }
+    });
+    return out;
+  }
+
+  const terminalBlocks = $derived.by(() => {
+    const set = new Set<string>();
+    for (const w of view?.windows ?? [])
+      for (const layer of w.layers)
+        for (const b of layer.blocks ?? [])
+          if ((b.creator_name ?? "").startsWith("com.superlogical.terminal") || (b.flavor ?? "").startsWith(SHELL))
+            set.add(b.block_id);
+    return set;
+  });
+
+  const moves =$derived(current ? new Moves(current.server, current.session_id, () => view) : null);
+  const otherSessions = $derived(
+    current
+      ? (sessions[current.server] ?? []).filter((s) => s.session_id !== current!.session_id).map((s) => ({ id: s.session_id, label: s.label }))
+      : [],
+  );
+  const otherWindows = $derived(
+    (view?.windows ?? []).filter((w) => w.window_id !== activeWindow?.window_id).map((w) => ({ id: w.window_id, label: w.label || "Window" })),
+  );
+  const allPanes = $derived(
+    (view?.windows ?? []).flatMap((w) =>
+      blocksOf(w).map((b) => ({ id: b, label: (w.window_id === activeWindow?.window_id ? "" : `${w.label || "Window"} › `) + blockLabel(b) })),
+    ),
+  );
+
+  /** Reopen what this client closed last (client.undo_close) and show it. */
+  async function undoClose() {
+    const server = current?.server ?? lastCloser;
+    try {
+      const r = await rex.call(server, "client.undo_close", {});
+      await jumpTo(server, r);
+      return r;
+    } catch (e) {
+      // Closes can be undone for about a minute, and only by the app that
+      // closed them, so "nothing left" is normal rather than an error.
+      if (/\bnot_found\b/.test(String(e))) notify("Nothing to reopen. Closed panes, tabs and sessions can be brought back for about a minute.", "info", { key: "undo" });
+      else status = `Undo close: ${e}`;
+    }
+  }
+
+  /** Show a place that may be in another session. */
+  async function jumpTo(server: string, p: Place | null) {
+    if (!p?.session_id) return;
+    if (current?.server === server && current.session_id === p.session_id) return loadView();
+    await refreshSessions(server);
+    await openSession(server, sessions[server]?.find((x) => x.session_id === p.session_id) ?? { session_id: p.session_id, label: "" });
+  }
+
+  async function renameSession(server: string, session_id: string, label: string) {
+    await rex.call(server, "session.set_label", { session_id, label }).catch((e) => (status = `Rename: ${e}`));
+  }
+
+  async function move(f: (m: Moves) => Promise<unknown>) {
+    if (!moves) return;
+    try {
+      await f(moves);
+    } catch (e) {
+      status = `Move: ${e}`;
+    }
+  }
+
+  function onDrop(item: DragItem, t: DropTarget) {
+    if (!current) return;
+    const toSession = t.kind === "session" && t.server === current.server && t.id !== current.session_id;
+    if (item.kind === "block") {
+      if (t.kind === "block" && t.id !== item.id) move((m) => m.swap(item.id, t.id));
+      else if (t.kind === "window") move((m) => m.toWindow(item.id, t.id));
+      else if (toSession) move((m) => m.blockToSession(item.id, t.id));
+    } else if (t.kind === "window") move((m) => m.windowBefore(item.id, t.id));
+    else if (toSession) move((m) => m.windowToSession(item.id, t.id));
+  }
+
+  function onKey(e: KeyboardEvent) {
+    if (e.ctrlKey && e.shiftKey && !e.altKey && e.code === "KeyT") {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      undoClose();
+    }
+  }
+
+
+  // Errors also show up as a toast.
+  $effect(() => {
+    if (status) notify(status, "error", { key: "status", timeout: 10000 });
+  });
+
+  // Reopen the last session on start; remember the open one.
+  let restored = $state(false);
+  async function restoreLast() {
+    await settingsReady();
+    const last = settings["state.lastSession"];
+    if (last && settings["startup.restoreSession"] && !current && !(await invoke("rex_autotest"))) {
+      const s = sessions[last.server]?.find((x) => x.session_id === last.session_id);
+      if (s) await openSession(last.server, s);
+    }
+    restored = true;
+  }
+  $effect(() => {
+    const c = current;
+    if (restored) rememberSession(c);
+  });
+
+  function serverLabel(id: string) {
+    return servers.find((s) => s.id === id)?.label ?? id;
+  }
+
+  async function refreshServers() {
+    servers = await rex.servers();
+  }
+
+  /** Connect new servers once: local and WSL right away, remote ones too
+   * (a failure just shows a Connect button). */
+  async function connectNew() {
+    distros = await rex.wslDistros();
+    wsl.distros = distros.map((d) => d.name);
+    await Promise.all(
+      servers.filter((s) => !tried.has(s.id)).map((s) => {
+        tried.add(s.id);
+        return connectServer(s.id);
+      }),
+    );
+  }
+
+  async function addServer(e: Event) {
+    e.preventDefault();
+    try {
+      const s = await rex.addServer(newLabel, newAddress);
+      newLabel = "";
+      newAddress = "";
+      adding = false;
+      await refreshServers();
+      tried.add(s.id);
+      await connectServer(s.id);
+    } catch (err) {
+      status = `Add server: ${err}`;
+    }
+  }
+
+  async function removeServer(srv: ServerInfo) {
+    if (!confirm(`Remove "${srv.label}" from the list? Its server and sessions keep running.`)) return;
+    if (current?.server === srv.id) {
+      current = null;
+      view = null;
+    }
+    await rex.removeServer(srv.id).catch((e) => (status = `${e}`));
+    tried.delete(srv.id);
+    await refreshServers();
+  }
+
+  async function refreshSessions(server: string) {
+    try {
+      const r = await rex.call(server, "session.list");
+      sessions[server] = r.sessions ?? [];
+    } catch (e) {
+      sessions[server] = [];
+    }
+  }
+
+  async function connectServer(server: string) {
+    try {
+      const r = await rex.connect(server);
+      clientIds[server] = r.client_id;
+      versions[server] = r.server?.rex_version ?? "";
+      await refreshSessions(server);
+      progs.loadServer(server, (sessions[server] ?? []).map((s) => s.session_id));
+    } catch (e) {
+      console.warn("connect", server, e);
+    }
+    await refreshServers();
+  }
+
+  // Bumped on every attach; the view it produced carries the same number, so a tab count is only
+  // compared within one attach (never across startup, a reconnect or a session switch).
+  let attachSeq = 0;
+  let viewSeq = -1;
+  async function loadView() {
+    if (!current) return;
+    const c = current;
+    const seq = attachSeq;
+    const had = viewSeq === seq ? (view?.windows?.length ?? 0) : 0;
+    const v: View = await rex.call(c.server, "session.view", { session_id: c.session_id });
+    if (current?.server !== c.server || current.session_id !== c.session_id || attachSeq !== seq) return;
+    view = v;
+    viewSeq = seq;
+    // The last tab went away (closed elsewhere, or its last program exited): end the session
+    // instead of leaving it empty on the server, like Windows Terminal closes its window.
+    if (had > 0 && !(v.windows ?? []).length && settings["session.endWithLastTab"]) endSession(c, false);
+  }
+
+  async function openSession(server: string, s: Session) {
+    if (current && (current.server !== server || current.session_id !== s.session_id)) {
+      rex.detach(current.server, current.session_id).catch(() => {});
+    }
+    current = { server, session_id: s.session_id };
+    view = null;
+    const seq = ++attachSeq;
+    try {
+      const r = await rex.attach(server, s.session_id);
+      if (attachSeq !== seq) return;
+      clientIds[server] = r.client_id;
+      view = r.view;
+      viewSeq = seq;
+      status = "";
+      const srv = servers.find((x) => x.id === server);
+      if (srv) agent.ensure(srv, s.session_id, r.client_id);
+    } catch (e) {
+      status = `Attach failed: ${e}`;
+    }
+  }
+
+  async function act(method: string, payload: Record<string, unknown>) {
+    if (!current) return;
+    try {
+      return await rex.call(current.server, method, { session_id: current.session_id, ...payload });
+    } catch (e) {
+      status = `${method}: ${e}`;
+    }
+  }
+
+  function shellBlock(extra: Record<string, unknown> = {}) {
+    return { block: { flavor: SHELL, ...(Object.keys(extra).length ? { options: extra } : {}) } };
+  }
+
+  async function newSession(server: string, label: string | null = null) {
+    try {
+      const r = await rex.call(server, "session.create", {
+        ...(label ? { label } : {}),
+        initial_windows: [{ layout: shellBlock() }],
+      });
+      await refreshSessions(server);
+      const s = sessions[server]?.find((x) => x.session_id === r.session_id) ?? { session_id: r.session_id, label: label ?? "" };
+      await openSession(server, s);
+    } catch (e) {
+      status = `Create failed: ${e}`;
+    }
+  }
+
+  /** End a session (the open one by default). Undoable for about a minute with Ctrl+Shift+T. */
+  async function endSession(target: { server: string; session_id: string } | null = current, ask = true) {
+    if (!target) return;
+    const c = { server: target.server, session_id: target.session_id };
+    const label = sessions[c.server]?.find((s) => s.session_id === c.session_id)?.label;
+    if (ask && !confirm(`End session "${label ?? c.session_id}" and every program in it? (Ctrl+Shift+T brings it back for a minute.)`)) return;
+    if (current?.server === c.server && current.session_id === c.session_id) {
+      current = null;
+      view = null;
+    }
+    lastCloser = c.server;
+    try {
+      await rex.call(c.server, "session.destroy", { session_id: c.session_id, undoable: true });
+    } catch (e) {
+      notify(`Couldn't end the session: ${e}`, "error", { key: "end-session" });
+    }
+    await refreshSessions(c.server);
+  }
+
+  /** Block ids in the current session, to find the one a WSL tab or split adds. */
+  const blockIds = () => new Set((view?.windows ?? []).flatMap((w) => w.layers.flatMap((l) => leaves(l.layout).map((x) => x.block_id))));
+  /** Remember which distro a new WSL pane runs (its icon, and splits of it). */
+  async function withWsl(distro: string | undefined, run: () => Promise<unknown>) {
+    const before = blockIds();
+    const r = await run();
+    if (!distro || !current) return r;
+    const s = current;
+    // The new block shows up with the next view.
+    for (let i = 0; i < 40; i++) {
+      const added = [...blockIds()].filter((b) => !before.has(b));
+      if (added.length) {
+        for (const b of added) wsl.byBlock[b] = distro;
+        break;
+      }
+      if (current !== s) break;
+      await new Promise((ok) => setTimeout(ok, 50));
+    }
+    return r;
+  }
+  const newTab = (options: Record<string, unknown> = {}) => {
+    tabMenu = false;
+    const distro = (options as { wslDistro?: string }).wslDistro;
+    const { wslDistro: _, ...opts } = options as Record<string, unknown> & { wslDistro?: string };
+    return withWsl(distro, () => act("session.new_window", { layout: shellBlock(opts), focus: true }));
+  };
+  // A WSL shell as a terminal of the Windows server.
+  const wslShell = (d: string, cwd = "~") => ({ shell: "none", command: ["wsl.exe", "-d", d, "--cd", cwd], wslDistro: d });
+  /** A new pane like the focused one: a WSL pane splits into the same distro (in its directory, when it reported one), anything else into the default shell. */
+  function likeFocused(): Record<string, unknown> {
+    const b = activeWindow?.focused_block_id;
+    if (!b || !current) return {};
+    if (isWslPane(current.server, current.session_id, b)) {
+      const d = wslDistroOf(b) ?? distros.find((x) => !/^docker-desktop/i.test(x.name))?.name ?? "Debian";
+      const pwd = procs.get(current.server, current.session_id, b)?.pwd?.path;
+      return wslShell(d, pwd?.startsWith("/") ? pwd : "~");
+    }
+    return {};
+  }
+  const split = (direction: "horizontal" | "vertical", options: Record<string, unknown> = likeFocused()) => {
+    const distro = (options as { wslDistro?: string }).wslDistro;
+    const { wslDistro: _, ...opts } = options as Record<string, unknown> & { wslDistro?: string };
+    return withWsl(distro, () =>
+      act("session.new_split", {
+        anchor_id: activeWindow?.focused_block_id ?? undefined,
+        window_id: activeWindow?.focused_block_id ? undefined : activeWindow?.window_id,
+        direction,
+        side: "after",
+        layout: shellBlock(opts),
+        focus: true,
+      }),
+    );
+  };  const closePane = () =>
+    activeWindow?.focused_block_id && act("block.close", { block_id: activeWindow.focused_block_id, undoable: true });
+  // Closing the last tab ends the session (setting), since Rex would keep it empty.
+  const closeTab = (w: Win) => {
+    const ws = view?.windows ?? [];
+    if (settings["session.endWithLastTab"] && current && ws.length === 1 && ws[0].window_id === w.window_id) return endSession(current, false);
+    return act("session.close_window", { window_id: w.window_id, undoable: true });
+  };
+  const focusTab = (w: Win) => {
+    // Show it now; the server's view change confirms it a round trip later.
+    if (view && view.active_window_id !== w.window_id) view.active_window_id = w.window_id;
+    return act("session.focus_window", { window_id: w.window_id });
+  };
+  const focusPane = (block_id: string) => {
+    if (activeWindow?.focused_block_id !== block_id) act("session.focus_block", { block_id });
+  };
+  const zoomPane = () =>
+    activeWindow?.focused_block_id && act("session.zoom_block", { block_id: activeWindow.focused_block_id });
+
+  // The client's own actions, for the command palette (Ctrl+Shift+P).
+  const focusedPane = () => (activeWindow?.focused_block_id ? panes[activeWindow.focused_block_id] : undefined);
+  const paneAct = (f: (p: TerminalPane) => unknown) => () => {
+    const p = focusedPane();
+    if (!p) throw new Error("no focused terminal");
+    return f(p);
+  };
+  const clientActions = $derived.by<ClientAction[]>(() => {
+    const srv = current?.server ?? servers.find((s) => s.status === "connected")?.id;
+    const a: ClientAction[] = [
+      { name: "session.new", title: "New Session", category: "Session", run: () => srv && newSession(srv) },
+      { name: "agents.show", title: "Show Agent Dashboard", category: "View", keywords: "ai programs status waiting failed working", run: () => (dashOpen = true) },
+      { name: "resume.show", title: "Show Program Resume", category: "Server", keywords: "restart trust rules", run: () => (resumeFor = servers.find((s) => s.id === srv) ?? null) },
+      ...gActions({ server: srv, current, focused: activeWindow?.focused_block_id ?? null, side: (t) => (side = t), templates: () => (templatesOpen = true), park: parkPane, opened: openCreated }),
+      ...featureFActions(),
+    ];
+    if (!current) return a;
+    a.push(
+      { name: "session.end", title: "End Session", category: "Session", run: endSession },
+      { name: "window.new", title: "New Tab", category: "Tab", run: () => newTab() },
+      ...distros.filter(() => current?.server === "local").map((d) => ({ name: "window.new", title: `New Tab: WSL ${d.name}`, category: "Tab", args: { wsl: d.name }, run: () => newTab(wslShell(d.name)) })),
+      { name: "window.close", title: "Close Tab", category: "Tab", run: () => activeWindow && closeTab(activeWindow) },
+      { name: "window.next", title: "Next Tab", category: "Tab", run: () => act("session.focus_next_window", {}) },
+      { name: "window.previous", title: "Previous Tab", category: "Tab", run: () => act("session.focus_previous_window", {}) },
+      { name: "pane.split", title: "Split Right", category: "Pane", args: { direction: "right" }, run: () => split("horizontal") },
+      { name: "pane.split", title: "Split Down", category: "Pane", args: { direction: "down" }, run: () => split("vertical") },
+      ...(current?.server === "local"
+        ? [
+            { name: "pane.split", title: "Split Right: Default Shell", category: "Pane", args: { direction: "right", shell: "default" }, run: () => split("horizontal", {}) },
+            { name: "pane.split", title: "Split Down: Default Shell", category: "Pane", args: { direction: "down", shell: "default" }, run: () => split("vertical", {}) },
+            ...distros.flatMap((d) => [
+              { name: "pane.split", title: `Split Right: WSL ${d.name}`, category: "Pane", args: { direction: "right", wsl: d.name }, run: () => split("horizontal", wslShell(d.name)) },
+              { name: "pane.split", title: `Split Down: WSL ${d.name}`, category: "Pane", args: { direction: "down", wsl: d.name }, run: () => split("vertical", wslShell(d.name)) },
+            ]),
+          ]
+        : []),
+      { name: "pane.zoom", title: "Zoom Pane", category: "Pane", run: zoomPane },
+      { name: "pane.close", title: "Close Pane", category: "Pane", run: closePane },
+      { name: "pane.next", title: "Next Pane", category: "Pane", run: () => act("session.focus_next_pane", {}) },
+      { name: "pane.previous", title: "Previous Pane", category: "Pane", run: () => act("session.focus_previous_pane", {}) },
+      { name: "pane.find", title: "Find in Scrollback", category: "Pane", keywords: "search", run: paneAct((p) => p.openSearch()) },
+      { name: "pane.export", title: "Export Pane: Plain Text", category: "Pane", args: { format: "text" }, keywords: "save", run: paneAct((p) => p.exportContent("text")) },
+      { name: "pane.export", title: "Export Pane: With Colors (ANSI)", category: "Pane", args: { format: "vt" }, keywords: "save vt", run: paneAct((p) => p.exportContent("vt")) },
+      { name: "pane.export", title: "Export Pane: With Colors (HTML)", category: "Pane", args: { format: "html" }, keywords: "save", run: paneAct((p) => p.exportContent("html")) },
+    );
+    return a;
+  });
+
+  /** Show a session just made elsewhere (a template). */
+  async function openCreated(server: string, session_id: string) {
+    await refreshSessions(server);
+    await openSession(server, sessions[server]?.find((x) => x.session_id === session_id) ?? { session_id, label: "" });
+  }
+
+  function onEvent(server: string, ev: any) {
+    progs.event(server, ev);
+    procs.event(server, ev);
+    clipboardEvent(server, ev);
+    clients.event(server, ev);
+    switch (ev.type) {
+      case "session_created":
+      case "session_destroyed":
+      case "session_moved":
+        refreshSessions(server);
+        if (ev.type === "session_destroyed" && current?.server === server && current.session_id === ev.payload?.session_id) {
+          current = null;
+          view = null;
+        }
+        break;
+      case "session_event": {
+        const sid = ev.payload?.session_id;
+        const inner = ev.payload?.event;
+        if (inner?.type === "session_label_changed") refreshSessions(server);
+        if (current?.server === server && current.session_id === sid && inner?.type === "session_view_changed") {
+          const rev = inner.payload?.revision ?? Infinity;
+          if (!view || rev > view.revision) loadView();
+        }
+        break;
+      }
+    }
+  }
+
+  async function onServerStatus(p: { server: string; status: string; resumed: boolean | null }) {
+    await refreshServers();
+    if (p.status === "connected") {
+      await refreshSessions(p.server);
+      if (p.resumed === false) progs.loadServer(p.server, (sessions[p.server] ?? []).map((s) => s.session_id));
+      if (p.resumed === false && current?.server === p.server) {
+        // The server forgot us: attach again and reopen every pane.
+        const s = sessions[p.server]?.find((x) => x.session_id === current!.session_id);
+        if (s) {
+          await openSession(p.server, s);
+          epoch++;
+        } else {
+          current = null;
+          view = null;
+        }
+      }
+    }
+  }
+
+  // Keep keyboard focus on the focused block's pane.
+  $effect(() => {
+    const f = activeWindow?.focused_block_id;
+    if (f) tick().then(() => panes[f]?.focus());
+  });
+
+  // REX4W_AUTOTEST=<name>: scripted checks, see docs/TESTING.md.
+  async function autotest() {
+    const name = await invoke<string | null>("rex_autotest");
+    if (!name) return;
+    (window as any).__rexAutotest = name;
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    const screenOf = (b: string) => {
+      const t = (window as any).__rexTerms?.[b];
+      if (!t) return [];
+      const lines: string[] = [];
+      for (let i = 0; i < t.buffer.active.length; i++) lines.push(t.buffer.active.getLine(i)?.translateToString(true) ?? "");
+      return lines.filter((l) => l.trim()).slice(-6);
+    };
+    const report: Record<string, unknown> = { name };
+    if (await featureTests(name, {
+      newSession, act, sleep, report,
+      current: () => current, activeWindow: () => activeWindow, panes: () => panes, servers: () => servers,
+      palette: () => palette, resume: async (s) => ((resumeFor = s), await tick(), resumePanel),
+    })) return;
+    const typeKeys = async (text: string) => {
+      const ta = document.querySelector<HTMLTextAreaElement>(".pane.focused textarea")!;
+      for (const ch of text) {
+        const code = ch === " " ? "Space" : ch === "-" ? "Minus" : /\d/.test(ch) ? `Digit${ch}` : `Key${ch.toUpperCase()}`;
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: ch, code, bubbles: true }));
+      }
+      ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+      await sleep(2500);
+    };
+    report.servers = servers.map((s) => `${s.id}:${s.status}`);
+    report.distros = distros;
+    if (name.startsWith("e-")) {
+      await autotestE(name, report, {
+        server: "local", newSession, current: () => current, view: () => view, activeWindow: () => activeWindow,
+        clientId: () => clientIds.local ?? "", panes: () => panes, act, sleep, refreshSessions, openSession,
+        openDash: () => (dashOpen = true), dashOpen: () => dashOpen,
+        split, wslShell, distros: () => distros.map((d) => d.name),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("u-")) {
+      await autotestU(name, report, {
+        newSession, act, sleep, current: () => current, activeWindow: () => activeWindow, servers: () => servers,
+        openDash: async () => ((dashOpen = true), await tick()), closeDash: () => (dashOpen = false),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("h-")) {
+      await autotestH(name, { current: () => current, view: () => view, activeWindow: () => activeWindow, status: () => status, newSession, sessions: () => sessions.local ?? [], act, focusTab, undoClose });
+      return;
+    }
+    if (name.startsWith("a-")) {
+      await autotestA(name, {
+        server: "local",
+        current: () => current,
+        view: () => view,
+        activeWindow: () => activeWindow,
+        sessions: () => sessions.local ?? [],
+        status: () => status,
+        trayReport: () => trayReport,
+        progs,
+        moves: () => moves,
+        newSession,
+        openSession,
+        refreshSessions,
+        act,
+        undoClose,
+      });
+      return;
+    }
+    if (name.startsWith("f-")) {
+      await autotestF(name, report, {
+        servers: () => servers, refreshServers, connectServer, tried, newSession, split, newTab: () => newTab(), act, sleep, screenOf,
+        current: () => current, view: () => view, activeWindow: () => activeWindow, nav, multiRun: () => multiRun!,
+        requests: () => clientRequests!, tabTerminals,
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("ui:")) {
+      await uiScenario(name, {
+        newSession, split, newTab: () => newTab(),
+        demo: {
+          refreshSessions, openSession, focusTab, servers: () => servers, view: () => view,
+          setDash: (o) => (dashOpen = o), palette: () => palette,
+        },
+      }, report);
+      await invoke("rex_autotest_report", { report });
+      return;
+    }
+    if (name.startsWith("g-")) {
+      await runAutotestG(name, report, {
+        newSession, openSession, openCreated, refreshSessions, act, sleep, screenOf,
+        current: () => current, view: () => view, activeWindow: () => activeWindow, servers: () => servers,
+        setSide: async (t) => ((side = t), await tick()), templates: async () => ((templatesOpen = true), await tick(), templatesDlg!),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("panel:")) {
+      await runPanelAutotest(name, report, {
+        servers: () => servers, refreshServers, connectServer, openPanel, panelServer: () => panel?.server ?? null,
+        newSession, current: () => current, focusedBlock: () => activeWindow?.focused_block_id, screenOf,
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "remote" || name.startsWith("remote:")) {
+      // "remote" expects a throwaway server on http://127.0.0.1:7399 (see README);
+      // "remote:<address>" uses that address, e.g. remote:ssh://user@host.
+      const address = name === "remote" ? "http://127.0.0.1:7399" : name.slice(7);
+      const id = "saved:autotest-remote";
+      await rex.addServer("autotest-remote", address);
+      await refreshServers();
+      tried.add(id);
+      await connectServer(id);
+      report.remote = servers.find((s) => s.id === id);
+      await newSession(id, "rex4windows-autotest");
+      await sleep(2500);
+      await typeKeys("echo over-remote");
+      await typeKeys("uname -s");
+      report.remoteScreen = screenOf(activeWindow?.focused_block_id!);
+      await rex.call(id, "session.destroy", { session_id: current?.session_id });
+      await rex.removeServer(id);
+      await invoke("rex_autotest_report", { report });
+      return;
+    }
+    await newSession("local", "rex4windows-autotest");
+    if (name === "wsl") {
+      await sleep(1500);
+      await newTab(wslShell(distros[0]?.name ?? "Debian"));
+      // Wait for the shell prompt to settle: keys typed while a login shell is still
+      // starting are typeahead the shell itself may swallow (same in any terminal).
+      let last = "", stable = 0;
+      for (let i = 0; i < 40 && stable < 4; i++) {
+        await sleep(500);
+        const now = screenOf(activeWindow?.focused_block_id!).join("\n");
+        stable = now && now === last ? stable + 1 : 0;
+        last = now;
+      }
+      await typeKeys("uname -s");
+      await sleep(1500);
+      report.wslScreen = screenOf(activeWindow?.focused_block_id!);
+      await invoke("rex_autotest_report", { report });
+      return;
+    }
+    await sleep(1500);
+    const first = activeWindow?.focused_block_id!;
+    // Type through the real key path: synthetic key events on xterm's textarea.
+    const ta = document.querySelector<HTMLTextAreaElement>(".pane.focused textarea")!;
+    for (const ch of "echo typed-keys") {
+      const code = ch === " " ? "Space" : ch === "-" ? "Minus" : `Key${ch.toUpperCase()}`;
+      ta.dispatchEvent(new KeyboardEvent("keydown", { key: ch, code, bubbles: true }));
+      ta.dispatchEvent(new KeyboardEvent("keyup", { key: ch, code, bubbles: true }));
+    }
+    ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+    await sleep(1500);
+    report.typed = screenOf(first);
+    if (name === "layout" || name === "all") {
+      await split("horizontal");
+      await sleep(1500);
+      await split("vertical");
+      await sleep(1500);
+      await newTab();
+      await sleep(1500);
+      report.windows = view?.windows?.map((w) => ({
+        label: w.label,
+        blocks: w.layers.flatMap((l) => leaves(l.layout).map((x) => x.rect.map((n) => +n.toFixed(2)))),
+      }));
+      report.panesShown = placed.length;
+      report.tabs = document.querySelectorAll(".tab").length;
+    }
+    if (name === "reconnect" || name === "all" || name === "fresh") {
+      await rex.sever("local", name === "fresh");
+      await sleep(4000);
+      report.statusAfterSever = servers.find((s) => s.id === "local")?.status;
+      const b = activeWindow?.focused_block_id!;
+      const ta2 = document.querySelector<HTMLTextAreaElement>(".pane.focused textarea")!;
+      for (const ch of "echo after-sever") {
+        const code = ch === " " ? "Space" : ch === "-" ? "Minus" : `Key${ch.toUpperCase()}`;
+        ta2.dispatchEvent(new KeyboardEvent("keydown", { key: ch, code, bubbles: true }));
+      }
+      ta2.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", bubbles: true }));
+      await sleep(1500);
+      report.afterSever = screenOf(b);
+    }
+    const firstTab = view?.windows?.[0];
+    if (firstTab) await focusTab(firstTab);
+    await sleep(1500);
+    report.status = status;
+    await invoke("rex_autotest_report", { report });
+  }
+
+  onMount(() => {
+    const un = [
+      listen<{ server: string; event: any }>("rex-event", (e) => onEvent(e.payload.server, e.payload.event)),
+      listen<any>("rex-server-status", (e) => onServerStatus(e.payload)),
+      listen<{ server: string; session_id: string; block_id: string | null }>("rex-tray-open", async (e) => {
+        const it = e.payload;
+        await jumpTo(it.server, { session_id: it.session_id });
+        if (it.block_id) rex.call(it.server, "session.focus_block", { session_id: it.session_id, block_id: it.block_id }).catch(() => {});
+      }),
+      listen("rex-servers-changed", async () => {
+        await refreshServers();
+        await connectNew();
+      }),
+    ];
+    (async () => {
+      inAutotest = !!(await invoke("rex_autotest"));
+      resources.start(() => servers, inAutotest);
+      claude.start(() => servers, inAutotest);
+      await refreshServers();
+      await connectNew();
+      await restoreLast();
+      await autotest();
+    })();
+    return () => un.forEach((p) => p.then((f) => f()));
+  });
+</script>
+
+<svelte:window onkeydowncapture={onKey} />
+<MruSwitcher
+  server={() => current?.server ?? null}
+  origin={() =>
+    current && activeWindow
+      ? { session_id: current.session_id, window_id: activeWindow.window_id, block_id: activeWindow.focused_block_id }
+      : null}
+  {sessionLabel}
+  onjump={(server, p) => jumpTo(server, p)}
+/>
+{#if drag.item}
+  <div class="drag-ghost" style="left:{drag.x + 12}px;top:{drag.y + 8}px">
+    {drag.item.kind === "block" ? "Pane" : "Tab"}: {drag.item.label}
+  </div>
+{/if}
+
+<div class="app">
+  <aside>
+    <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.svg" alt="" draggable="false" />Rex</div>
+    {#each servers as srv (srv.id)}
+      <section data-drop-server={srv.id}>
+        <header>
+          <span class="kind" data-os={serverKind(srv).brand ?? serverKind(srv).glyph}><KindIcon kind={serverKind(srv)} /><StatusDot status={srv.status} title={srv.error ?? srv.status} /></span>
+          <strong title={versions[srv.id] ? `${srv.label} · rex ${versions[srv.id]}` : srv.label}>{srv.label}</strong>
+          <span class="grow"></span>
+          <IconButton class="reveal" icon="more" size="sm" label="Server: status, forwards, files, hosts, pairing" onclick={() => openPanel(srv.id)} />
+          {#if srv.status === "connected"}
+            <IconButton class="reveal" icon="history" size="sm" label="Program Resume: what restarts after a server restart" onclick={() => (resumeFor = srv)} />
+          {/if}
+          {#if srv.id !== "local"}
+            <IconButton class="reveal" icon="dismiss" size="sm" label="Remove from list" onclick={() => removeServer(srv)} />
+          {/if}
+          {#if srv.status === "disconnected"}
+            <IconButton icon="plug" size="sm" label={srv.error ? `Connect (${srv.error})` : "Connect"} onclick={() => connectServer(srv.id)} />
+          {:else}
+            <IconButton icon="add" size="sm" label="New session" onclick={() => newSession(srv.id)} />
+          {/if}
+        </header>
+        {#if srv.kind !== "local"}<div class="dim addr">{srv.kind} · {srv.address}</div>{/if}
+        {#if usageCapable(srv, inAutotest)}<ServerMeter server={srv} ondashboard={() => (dashOpen = true)} onjump={(sid, b) => goToBlock(srv.id, sid, b)} />{/if}
+        {#if srv.status === "reconnecting"}<div class="dim warn">Reconnecting…</div>{/if}
+        {#if srv.status === "disconnected" && srv.error}<div class="dim err" title={srv.error}>{srv.error}</div>{/if}
+        <ul>
+          {#each sessions[srv.id] ?? [] as s (s.session_id)}
+            <li data-drop="session" data-id={s.session_id} data-server={srv.id}>
+              {#if renaming === `${srv.id}|${s.session_id}`}
+                <EditableLabel
+                  value={s.label}
+                  editing={true}
+                  ondone={() => (renaming = null)}
+                  onsave={(label) => renameSession(srv.id, s.session_id, label)}
+                />
+              {:else}
+                <button
+                  class="sess"
+                  class:active={current?.server === srv.id && current?.session_id === s.session_id}
+                  onclick={() => openSession(srv.id, s)}
+                  ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
+                  oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
+                  title="{s.session_id} · double-click to rename · right-click for more"
+                  ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span><ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
+                >
+                <Menu
+                  items={[
+                    { label: "Open", icon: "terminal", run: () => openSession(srv.id, s) },
+                    { label: "Rename", icon: "edit", run: () => (renaming = `${srv.id}|${s.session_id}`) },
+                    "sep",
+                    { label: "End session…", icon: "power", danger: true, run: () => endSession({ server: srv.id, session_id: s.session_id }) },
+                  ]}
+                  open={sessMenu === `${srv.id}|${s.session_id}`}
+                  onclose={() => (sessMenu = null)}
+                  align="left"
+                  label="Session"
+                />
+              {/if}
+            </li>
+          {:else}
+            {#if srv.status === "connected"}<li class="dim">No sessions</li>{/if}
+          {/each}
+        </ul>
+      </section>
+    {/each}
+    <span class="grow"></span>
+    {#if adding}
+      <form class="add" onsubmit={addServer}>
+        <input placeholder="Name (optional)" bind:value={newLabel} />
+        <input placeholder="ssh://user@host, https://host, http://host:port" bind:value={newAddress} required />
+        <div class="actions">
+          <Button type="submit" variant="accent" size="sm">Add</Button>
+          <Button size="sm" onclick={() => (adding = false)}>Cancel</Button>
+        </div>
+      </form>
+    {/if}
+    {#each claude.live as acc (acc.account?.uuid ?? acc.hosts.map((h) => h.server).join(","))}
+      <AccountMeter {acc} label={(id) => servers.find((x) => x.id === id)?.label ?? (id === "shell:test" ? "devbox" : id)} ondashboard={() => (dashOpen = true)} />
+    {/each}
+    <div class="bottom">
+      {#if !adding}<Button variant="subtle" icon="add" onclick={() => (adding = true)}>Add server</Button>{/if}
+      <span class="grow"></span>
+      <span class="agents-btn">
+        <IconButton icon="agents" label="Agents: what every program is doing" onclick={() => (dashOpen = true)} />
+        {#if progs.entries().some((e) => e.status.state === "waiting" || e.status.state === "failed")}<ProgDot
+            state={progs.entries().some((e) => e.status.state === "waiting") ? "waiting" : "failed"}
+          />{/if}
+      </span>
+      <IconButton icon="settings" label="Settings (Ctrl+,)" onclick={openSettings} />
+    </div>
+  </aside>
+
+  <main>
+    <!-- The title bar: tabs, then a drag area, the tools and the window buttons. -->
+    <nav class="tabs" data-tauri-drag-region>
+      {#if current && view}
+        {#each view.windows ?? [] as w (w.window_id)}
+          <!-- svelte-ignore a11y_no_static_element_interactions -->
+          <div
+            class="tab"
+            class:active={w.window_id === activeWindow?.window_id}
+            class:root={blocksOf(w).some(isRoot)}
+            data-drop="window"
+            data-id={w.window_id}
+            onpointerdown={(e) =>
+              renaming !== w.window_id && startDrag(e, { kind: "window", id: w.window_id, label: w.label || "Window" }, onDrop)}
+          >
+            {#if renaming === w.window_id}
+              <EditableLabel
+                value={w.label || ""}
+                editing={true}
+                ondone={() => (renaming = null)}
+                onsave={(label) => act("session.set_window_label", { window_id: w.window_id, label })}
+              />
+            {:else}
+              <button
+                class="tab-label"
+                onclick={() => focusTab(w)}
+                ondblclick={() => (renaming = w.window_id)}
+                title="{blocksOf(w).some(isRoot) ? 'Running as root · ' : ''}Double-click to rename · drag to reorder, or onto a session to move it there"
+                ><KindIcon kind={w.focused_block_id ? blockKind(current.server, current.session_id, w.focused_block_id) : blockKind("", "", "")} size={14} /><span class="sl">{tabTitle(w)}</span><ProgDot state={progs.of(current.server, current.session_id, blocksOf(w))} /></button
+              >
+            {/if}
+            <IconButton class="tab-x" icon="dismiss" size="sm" label="Close tab" onclick={() => closeTab(w)} />
+          </div>
+        {/each}
+        <div class="menu-wrap">
+          <IconButton icon="add" label="New tab" onclick={() => newTab()} />
+          {#if current.server === "local" && distros.length}
+            <IconButton icon="chevron-down" size="sm" label="New tab with…" active={tabMenu} onclick={() => (tabMenu = !tabMenu)} />
+            <Menu
+              items={[
+                { label: "PowerShell (default shell)", icon: "terminal", run: () => newTab() },
+                ...distros.map((d) => ({ label: `WSL: ${d.name}`, icon: "linux" as const, run: () => newTab(wslShell(d.name)) })),
+              ]}
+              open={tabMenu}
+              onclose={() => (tabMenu = false)}
+              align="left"
+              label="New tab with"
+            />
+          {/if}
+        </div>
+      {/if}
+      <span class="grow" data-tauri-drag-region></span>
+      {#if current && view}
+        <div class="tools">
+          <NavTools bind:this={navTools} {nav} server={current.server} session={current.session_id} tabBlocks={tabTerminals()} focused={activeWindow?.focused_block_id ?? null} />
+          <ClientsButton bind:this={clientsBtn} server={current.server} session={current.session_id} me={clientIds[current.server] ?? ""} {owners} />
+          <IconButton icon="split-right" label="Split right" onclick={() => split("horizontal")} />
+          <IconButton icon="split-down" label="Split down" onclick={() => split("vertical")} />
+          <IconButton icon="sidebar" label="Files, parked panes, ports" active={!!side} onclick={() => (side = side ? null : "files")} />
+          <div class="more-wrap">
+            <IconButton icon="more" label="More" active={moreOpen} onclick={() => (moreOpen = !moreOpen)} />
+            <Menu items={moreItems()} open={moreOpen} onclose={() => (moreOpen = false)} label="More" />
+          </div>
+        </div>
+      {/if}
+      <WindowControls />
+    </nav>
+    {#if current && view}
+      <div class="panes" class:multi={placed.length > 1}>
+        <!-- One title bar for the whole tab, for its focused pane (hidden with a single pane: the tab says it). -->
+        {#if placed.length}
+          {@const shown = placed.filter((x) => !x.hidden)}
+          {@const fb = shown.find((x) => x.block_id === activeWindow?.focused_block_id)?.block_id ?? shown[0]?.block_id ?? placed[0].block_id}
+          {#key fb}
+            <PaneHeader
+              block={fb}
+              kind={blockKind(current.server, current.session_id, fb)}
+              label={blockLabel(fb)}
+              st={progs.get(current.server, current.session_id, fb)}
+              root={isRoot(fb)}
+              panes={allPanes.filter((x) => x.id !== fb)}
+              windows={otherWindows}
+              sessions={otherSessions}
+              map={shown.map((x) => ({
+                id: x.block_id,
+                label: blockLabel(x.block_id),
+                rect: x.rect,
+                st: progs.get(current!.server, current!.session_id, x.block_id),
+                kind: blockKind(current!.server, current!.session_id, x.block_id),
+                focused: x.block_id === fb,
+              }))}
+              onfocuspane={focusPane}
+              onrename={(label) => act("session.set_block_label", { block_id: fb, label })}
+              onswap={(b) => move((m) => m.swap(fb, b))}
+              ontowindow={(w) => move((m) => (w ? m.toWindow(fb, w) : m.toNewWindow(fb)))}
+              ontosession={(sid) => move((m) => m.blockToSession(fb, sid))}
+              onclose={() => act("block.close", { block_id: fb, undoable: true })}
+              onpark={() => parkPane(fb)}
+              ondragstart={(e) => startDrag(e, { kind: "block", id: fb, label: blockLabel(fb) }, onDrop)}
+            >
+              {#snippet badge()}<PaneUsage server={current!.server} session={current!.session_id} block={fb} />{/snippet}
+              {#snippet tools()}
+                {#if terminalBlocks.has(fb)}<BroadcastToggle part="button" server={current!.server} session={current!.session_id} block={fb} />{/if}
+              {/snippet}
+            </PaneHeader>
+          {/key}
+        {/if}
+        <div class="pane-area">
+          {#key `${current.server}/${current.session_id}/${epoch}`}
+            {#each placedAll as p (p.block_id)}
+              <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+              <div
+                class="pane"
+                class:inactive={!p.active}
+                aria-hidden={!p.active}
+                data-block={p.block_id}
+                class:focused={p.block_id === activeWindow?.focused_block_id}
+                class:root={isRoot(p.block_id)}
+                style="left:{p.rect[0] * 100}%;top:{p.rect[1] * 100}%;width:{p.rect[2] * 100}%;height:{p.rect[3] *
+                  100}%;z-index:{p.z};display:{p.hidden ? 'none' : 'block'}"
+                onmousedown={() => focusPane(p.block_id)}
+                data-drop="block"
+                data-id={p.block_id}
+              >
+                {#if terminalBlocks.has(p.block_id)}<BroadcastToggle part="frame" server={current.server} session={current.session_id} block={p.block_id} />{/if}
+                <div class="pane-body">
+                {#if terminalBlocks.has(p.block_id)}
+                  <TerminalPane
+                    bind:this={panes[p.block_id]}
+                    server={current.server}
+                    sessionId={current.session_id}
+                    blockId={p.block_id}
+                    clientId={clientIds[current.server] ?? ""}
+                    focused={p.block_id === activeWindow?.focused_block_id}
+                    visible={p.active && !p.hidden}
+                    onsplit={(d) => (focusPane(p.block_id), split(d))}
+                    onclosepane={() => act("block.close", { block_id: p.block_id, undoable: true })}
+                    onfocus={() => focusPane(p.block_id)}
+                  />
+                {:else}
+                  <EmptyState icon="window" title="This block isn't a terminal" />
+                {/if}
+                {#if owners[p.block_id] && clientIds[current.server] && owners[p.block_id] !== clientIds[current.server] && terminalBlocks.has(p.block_id)}
+                  <OwnerBadge
+                    server={current.server}
+                    session={current.session_id}
+                    block={p.block_id}
+                    owner={owners[p.block_id]}
+                    ontakeover={() => panes[p.block_id]?.takeOver()}
+                  />
+                {/if}
+                </div>
+              </div>
+            {/each}
+          {/key}
+        </div>
+        {#if !(view.windows ?? []).length}
+          <EmptyState icon="window" title="This session has no tabs" text="It stays on the server until you end it.">
+            <div class="empty-actions">
+              <Button variant="accent" icon="add" onclick={() => newTab()}>New tab</Button>
+              <Button icon="power" onclick={() => endSession()}>End session</Button>
+            </div>
+          </EmptyState>
+        {:else if !placed.length}<EmptyState icon="window" title="This window has no blocks" />{/if}
+        <ThemeSync server={current.server} session={current.session_id} blocks={placed.map((p) => p.block_id).filter((b) => terminalBlocks.has(b))} />
+      </div>
+    {:else}
+      <div class="stage">
+        {#if current}
+          <EmptyState busy title="Attaching…" />
+        {:else}
+          <EmptyState
+            icon="terminal"
+            title="Click ＋ to start a session"
+            text="Or pick a session on the left. Sessions keep running on the server when you close the window."
+            hints={[
+              { keys: "Ctrl+,", label: "Settings" },
+              { keys: "Ctrl+Shift+C", label: "Copy selection" },
+              { keys: "Ctrl+V", label: "Paste" },
+            ]}
+          >
+            {#if servers.find((x) => x.id === "local")?.status === "connected"}
+              <Button variant="accent" icon="add" onclick={() => newSession("local")}>New session on This PC</Button>
+            {/if}
+          </EmptyState>
+        {/if}
+      </div>
+    {/if}
+  </main>
+  {#if side && current && view && servers.find((s) => s.id === current!.server)}
+    <SidePanel
+      server={servers.find((s) => s.id === current!.server)!}
+      session={current.session_id}
+      block={activeWindow?.focused_block_id && terminalBlocks.has(activeWindow.focused_block_id) ? activeWindow.focused_block_id : null}
+      revision={view.revision}
+      bind:tab={side}
+      {blockLabel}
+      onclose={() => (side = null)}
+    />
+  {/if}
+  {#if panel && servers.find((s) => s.id === panel!.server)}
+    <ServerPanel
+      server={servers.find((s) => s.id === panel!.server)!}
+      {servers}
+      bind:tab={panel.tab}
+      files={panel.files}
+      onclose={() => (panel = null)}
+    />
+  {/if}
+  <FileDrop {servers} {current} onserverdrop={(s, files) => openPanel(s, "files", files)} />
+</div>
+<CommandPalette
+  bind:this={palette}
+  server={current?.server ?? servers.find((s) => s.status === "connected")?.id ?? null}
+  sessionId={current?.session_id ?? null}
+  blockId={activeWindow?.focused_block_id ?? null}
+  actions={clientActions}
+  onstatus={(m) => (status = m)}
+  otherServers={crossServers(servers, current?.server ?? servers.find((s) => s.status === "connected")?.id ?? "")}
+/>
+<AgentDashboard
+  bind:open={dashOpen}
+  {serverLabel}
+  {sessionLabel}
+  blockLabel={(server, sid, block) =>
+    current?.server === server && current.session_id === sid
+      ? blockLabel(block)
+      : (procs.title(server, sid, block) ?? progs.labels[`${server}|${sid}|${block}`] ?? block.slice(-6))}
+  onjump={goToBlock}
+/>
+<TemplatesDialog
+  bind:this={templatesDlg}
+  bind:open={templatesOpen}
+  {servers}
+  {current}
+  currentLabel={current ? sessionLabel(current.server, current.session_id) : ""}
+  onopened={openCreated}
+/>
+<ClientRequests bind:this={clientRequests} servers={() => servers} />
+<MultiRun bind:this={multiRun} {servers} />
+{#if resumeFor}
+  <ResumePanel bind:this={resumePanel} server={resumeFor} onclose={() => (resumeFor = null)} />
+{/if}
+
+<style>
+  /* Colors, type, spacing and motion come from $lib/ui/tokens.css. */
+  .app {
+    display: flex;
+    height: 100vh;
+    background: var(--bg-app);
+  }
+  .grow {
+    flex: 1;
+  }
+
+  /* ---------- sidebar */
+  aside {
+    width: var(--sidebar-w);
+    flex: none;
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-2);
+    padding: 0 var(--sp-3) var(--sp-3) var(--sp-4);
+    box-sizing: border-box;
+    overflow: auto;
+  }
+  section {
+    padding-bottom: var(--sp-3);
+  }
+  section header {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    height: 32px;
+    padding: 0 var(--sp-1) 0 var(--sp-4);
+    color: var(--text-1);
+  }
+  section header strong {
+    font-weight: var(--fw-semibold);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .kind {
+    position: relative;
+    flex: none;
+    color: var(--text-2);
+  }
+  .kind :global(.dot) {
+    position: absolute;
+    right: -3px;
+    bottom: -3px;
+    box-shadow: 0 0 0 2px var(--bg-solid);
+  }
+  section header :global(.reveal) {
+    opacity: 0;
+    transition: opacity var(--dur-fast) var(--ease-std);
+  }
+  section header:hover :global(.reveal),
+  section header :global(.reveal:focus-visible) {
+    opacity: 1;
+  }
+  ul {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  li button {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    width: 100%;
+    height: 32px;
+    padding: 0 var(--sp-4) 0 30px;
+    border: none;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-1);
+    text-align: left;
+    cursor: default;
+    transition: background var(--dur-fast) var(--ease-std);
+  }
+  li button span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  li button :global(svg) {
+    color: var(--text-3);
+  }
+  li button:hover {
+    background: var(--fill-subtle-hover);
+  }
+  li button:active {
+    background: var(--fill-subtle-pressed);
+  }
+  li button.active {
+    background: var(--fill-selected);
+  }
+  li button.active :global(svg) {
+    color: var(--accent);
+  }
+  /* Fluent selection pill */
+  li button.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 50%;
+    width: 3px;
+    height: 16px;
+    margin-top: -8px;
+    border-radius: 2px;
+    background: var(--accent);
+    animation: pill-in var(--dur-normal) var(--ease-out);
+  }
+  @keyframes pill-in {
+    from {
+      transform: scaleY(0);
+    }
+  }
+  li.dim {
+    padding: var(--sp-2) 0 var(--sp-2) 30px;
+  }
+  .dim {
+    color: var(--text-3);
+    font-size: var(--fs-caption);
+  }
+  .addr {
+    margin: -6px 0 var(--sp-2) 32px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .warn,
+  .err {
+    margin: 0 var(--sp-4) var(--sp-3) 32px;
+    padding: var(--sp-2) var(--sp-4);
+    border-radius: var(--r-sm);
+    line-height: 16px;
+    word-break: break-word;
+    user-select: text;
+  }
+  .warn {
+    color: var(--text-1);
+    background: var(--warn-bg);
+  }
+  .err {
+    color: var(--text-1);
+    background: var(--err-bg);
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 3;
+    line-clamp: 3;
+    overflow: hidden;
+  }
+  .bottom {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding-top: var(--sp-3);
+  }
+  .add {
+    display: flex;
+    flex-direction: column;
+    gap: var(--sp-3);
+    padding: var(--sp-5);
+    border-radius: var(--r-lg);
+    background: var(--bg-layer);
+    border: 1px solid var(--stroke-card);
+    animation: rex-pop-in var(--dur-normal) var(--ease-out);
+  }
+  .add input {
+    height: var(--control-h);
+    box-sizing: border-box;
+    padding: 0 var(--sp-4);
+    border-radius: var(--r-sm);
+    border: 1px solid var(--stroke-control);
+    border-bottom-color: var(--text-3);
+    background: var(--fill-input);
+    outline: none;
+  }
+  .add input:focus {
+    background: var(--fill-input-focus);
+    border-bottom: 2px solid var(--accent);
+  }
+  .add .actions {
+    display: flex;
+    justify-content: flex-end;
+    gap: var(--sp-3);
+  }
+
+  /* ---------- title bar pieces */
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    flex: none;
+    height: var(--tabbar-h);
+    padding: 0 var(--sp-4);
+    color: var(--text-2);
+    font-size: var(--fs-caption);
+    font-weight: var(--fw-semibold);
+    letter-spacing: 0.2px;
+  }
+  .logo {
+    width: 16px;
+    height: 16px;
+    pointer-events: none;
+  }
+  .more-wrap,
+  .agents-btn {
+    position: relative;
+    display: flex;
+    align-items: center;
+  }
+  .agents-btn :global([data-status]) {
+    position: absolute;
+    right: 3px;
+    top: 3px;
+    pointer-events: none;
+  }
+  /* One pane: no title bar (the tab already says what runs there). It stays
+     in the DOM, so rename and the pane menu work the same from the palette. */
+  .panes:not(.multi) :global(.ph) {
+    display: none;
+  }
+  /* ---------- main column */
+  main {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+  }
+
+  /* Tab strip in the Windows Terminal style: the active tab takes the
+     terminal's color and runs into it. */
+  .tabs {
+    position: relative;
+    z-index: 2;
+    display: flex;
+    align-items: flex-end;
+    gap: 1px;
+    height: var(--tabbar-h);
+    padding: 0 0 0 var(--sp-2);
+    box-sizing: border-box;
+  }
+  .tab {
+    position: relative;
+    display: flex;
+    align-items: center;
+    height: 32px;
+    min-width: 0;
+    max-width: 220px;
+    padding: 0 var(--sp-2) 0 0;
+    border-radius: var(--r-lg) var(--r-lg) 0 0;
+    color: var(--text-2);
+    transition:
+      background var(--dur-fast) var(--ease-std),
+      color var(--dur-fast) var(--ease-std);
+  }
+  .tab:hover {
+    background: var(--fill-subtle-hover);
+    color: var(--text-1);
+  }
+  .tab.active {
+    background: var(--bg-term);
+    color: var(--text-1);
+    box-shadow:
+      0 0 0 1px var(--stroke-card),
+      0 1px 0 0 var(--bg-term);
+    animation: rex-fade-in var(--dur-normal) var(--ease-std);
+  }
+  /* Thin separators between inactive tabs */
+  .tab:not(.active):not(:hover) + .tab:not(.active):not(:hover)::before {
+    content: "";
+    position: absolute;
+    left: -1px;
+    top: 9px;
+    bottom: 9px;
+    width: 1px;
+    background: var(--stroke-divider);
+  }
+  .tab-label {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-4);
+    min-width: 0;
+    height: 100%;
+    padding: 0 var(--sp-2) 0 var(--sp-5);
+    border: none;
+    background: none;
+    color: inherit;
+    cursor: default;
+  }
+  .tab-label span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .tab.active .tab-label :global(svg) {
+    color: var(--accent);
+  }
+  .tab :global(.tab-x) {
+    opacity: 0;
+  }
+  .tab:hover :global(.tab-x),
+  .tab.active :global(.tab-x) {
+    opacity: 1;
+  }
+  li[data-drop="session"] {
+    position: relative;
+  }
+  .empty-actions {
+    display: flex;
+    gap: var(--sp-3);
+  }
+  .menu-wrap {
+    position: relative;
+    display: flex;
+    align-items: center;
+    gap: 0;
+    align-self: center;
+    margin-left: var(--sp-2);
+  }
+  .tools {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    align-self: center;
+    margin-right: var(--sp-3);
+  }
+  .sep {
+    width: 1px;
+    height: 16px;
+    margin: 0 var(--sp-2);
+    background: var(--stroke-divider);
+  }
+
+  /* Pane area: one rounded "content" surface. */
+  .panes {
+    position: relative;
+    flex: 1;
+    min-height: 0;
+    background: var(--bg-term);
+    border-top: 1px solid var(--stroke-card);
+    border-left: 1px solid var(--stroke-card);
+    border-top-left-radius: var(--r-lg);
+    overflow: hidden;
+  }
+  .pane.inactive {
+    visibility: hidden;
+  }
+  .pane {
+    position: absolute;
+    box-sizing: border-box;
+    background: var(--bg-term);
+    box-shadow: 0 0 0 0.5px var(--stroke-divider);
+  }
+  .pane-body {
+    position: absolute;
+    inset: 0;
+  }
+  /* The panes, below the tab's shared title bar when there are several. */
+  .pane-area {
+    position: absolute;
+    inset: 0;
+  }
+  .panes.multi .pane-area {
+    top: var(--pane-header-h);
+  }
+  li button.sess,
+  .tab-label {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .sl {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .drag-ghost {
+    position: fixed;
+    z-index: 3000;
+    pointer-events: none;
+    background: var(--bg-flyout);
+    border: 1px solid var(--accent);
+    border-radius: var(--r-md);
+    box-shadow: var(--shadow-flyout);
+    padding: 2px 8px;
+    font-size: 12px;
+  }
+  :global(body.rex-dragging [data-drop]:hover) {
+    outline: 2px dashed var(--accent);
+    outline-offset: -2px;
+  }
+  :global(body.rex-dragging) {
+    cursor: grabbing;
+  }
+  .placeholder {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    height: 100%;
+  }
+  /* With several panes, the focused one (the one the shared title bar shows)
+     gets a thin accent outline. */
+  .panes.multi .pane.focused::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    border: 1px solid var(--accent);
+    opacity: 0.85;
+    pointer-events: none;
+    animation: rex-fade-in var(--dur-normal) var(--ease-std);
+  }
+  /* Running as root (a non-Windows server reports user_id 0). */
+  .tab.root .tab-label,
+  .tab.root .tab-label :global(svg) {
+    color: var(--dot-err);
+  }
+  .stage {
+    flex: 1;
+    min-height: 0;
+    margin-top: var(--sp-4);
+    background: var(--bg-layer);
+    border-top: 1px solid var(--stroke-card);
+    border-left: 1px solid var(--stroke-card);
+    border-top-left-radius: var(--r-lg);
+  }
+</style>

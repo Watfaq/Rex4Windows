@@ -1,0 +1,328 @@
+// Self-test for usage: REX4W_AUTOTEST=u-all (run with notes/run-u.ps1, which
+// starts a throwaway server and prepares the fake transcripts folder).
+//
+// Expects:
+// - REX4W_CLAUDE_HOME=<t>\claude with empty folders projects\C--proj-a and
+//   projects\C--proj-b; <t>\proj (a folder for the fake Claude Code pane) and
+//   <t>\bin\claude.exe (a copy of timeout.exe, so a pane runs "claude").
+// - optional REX4W_TEST_SHELL (Git's sh.exe) for the remote-shell path.
+// Never reads the user's own transcripts: the transcript files here are
+// written by the test with a fixed timeline and the clock is pinned.
+//
+// u-shot:<theme>:<card|dash>: same fixture at a larger scale, then leaves the
+// hover card or the dashboard open for a PrintWindow screenshot.
+import { invoke } from "@tauri-apps/api/core";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import { rex, leaves, type Win } from "../rex";
+import { setSetting, settingsReady, type ThemePref } from "../settings.svelte";
+import { resources } from "./resources.svelte";
+import { claude, matchPanes, type Summary, type USession } from "./claude.svelte";
+import { visibility } from "./poll.svelte";
+import { paneIndex } from "./panes.svelte";
+import { parseResetText, tokensOf } from "./format";
+import { procs } from "../procinfo.svelte";
+
+type Ctx = {
+  newSession: (server: string, label: string) => Promise<unknown>;
+  act: (method: string, payload: Record<string, unknown>) => Promise<any>;
+  sleep: (ms: number) => Promise<unknown>;
+  current: () => { server: string; session_id: string } | null;
+  activeWindow: () => Win | null;
+  servers: () => { id: string; status: string }[];
+  openDash: () => Promise<unknown>;
+  closeDash: () => void;
+};
+
+const Z = (s: string) => Date.parse(s);
+/** The pinned clock: 2026-12-07 15:30 UTC; "today" starts at 00:00 UTC. */
+export const NOW = Z("2026-12-07T15:30:00Z");
+export const DAY_START = Z("2026-12-07T00:00:00Z");
+
+type Rec = { ts: string; sid: string; cwd: string; id: string; model: string; i: number; o: number; cr?: number; cw5?: number; cw1?: number };
+
+function line(r: Rec, scale: number) {
+  const usage: Record<string, unknown> = {
+    input_tokens: r.i * scale,
+    output_tokens: r.o * scale,
+    cache_creation_input_tokens: ((r.cw5 ?? 0) + (r.cw1 ?? 0)) * scale,
+    cache_read_input_tokens: (r.cr ?? 0) * scale,
+    cache_creation: { ephemeral_5m_input_tokens: (r.cw5 ?? 0) * scale, ephemeral_1h_input_tokens: (r.cw1 ?? 0) * scale },
+    service_tier: "standard",
+  };
+  return JSON.stringify({
+    parentUuid: null,
+    isSidechain: false,
+    userType: "external",
+    cwd: r.cwd,
+    sessionId: r.sid,
+    version: "2.1.0",
+    type: "assistant",
+    uuid: `u-${r.id}`,
+    timestamp: r.ts,
+    requestId: `req_${r.id}`,
+    message: { id: `msg_${r.id}`, type: "message", role: "assistant", model: r.model, content: [{ type: "text", text: "ok" }], usage },
+  });
+}
+
+function limitLine(ts: string, sid: string, cwd: string, text: string) {
+  return JSON.stringify({
+    cwd,
+    sessionId: sid,
+    type: "assistant",
+    timestamp: ts,
+    isApiErrorMessage: true,
+    message: { id: `msg_lim_${ts}`, model: "<synthetic>", role: "assistant", content: [{ type: "text", text }], usage: { input_tokens: 0, output_tokens: 0 } },
+  });
+}
+
+export const SID_A = "aaaaaaaa-0000-4000-8000-00000000000a";
+export const SID_B = "bbbbbbbb-0000-4000-8000-00000000000b";
+export const SID_C = "cccccccc-0000-4000-8000-00000000000c";
+/** The made-up account every fixture host is signed in to. */
+export const ACCOUNT = "00000000-test-4000-8000-0000000acc01";
+const S45 = "claude-sonnet-4-5-20250929";
+const O45 = "claude-opus-4-5-20251101";
+
+/** Write the fixture; returns paths. `scale` multiplies every token count. */
+async function writeFixture(root: string, scale: number) {
+  const base = root.replace(/[\\/]claude[\\/]?$/i, "");
+  const proj = `${base}\\proj`;
+  const fileA = `${root}\\projects\\C--proj-a\\${SID_A}.jsonl`;
+  const fileB = `${root}\\projects\\C--proj-b\\${SID_B}.jsonl`;
+  const a: string[] = [
+    line({ ts: "2026-11-28T09:15:00Z", sid: SID_A, cwd: proj, id: "r0", model: S45, i: 100, o: 100 }, scale),
+    line({ ts: "2026-12-05T12:20:00Z", sid: SID_A, cwd: proj, id: "r1", model: S45, i: 1000, o: 500, cr: 10000, cw5: 2000 }, scale),
+    // A user line and a non-usage line are skipped.
+    JSON.stringify({ type: "user", timestamp: "2026-12-07T09:39:00Z", sessionId: SID_A, cwd: proj, message: { role: "user", content: "hi" } }),
+    line({ ts: "2026-12-07T09:40:00Z", sid: SID_A, cwd: proj, id: "r2", model: O45, i: 200, o: 1000, cr: 50000, cw1: 1000 }, scale),
+    line({ ts: "2026-12-07T14:10:00Z", sid: SID_A, cwd: proj, id: "r4", model: O45, i: 400, o: 600, cr: 20000 }, scale),
+    // The same reply again (Claude Code writes one line per content block): counted once.
+    line({ ts: "2026-12-07T14:10:01Z", sid: SID_A, cwd: proj, id: "r4", model: O45, i: 400, o: 600, cr: 20000 }, scale),
+    // A 5-hour limit whose reset already passed, and a weekly limit still ahead (exact).
+    limitLine("2026-12-07T13:59:30Z", SID_A, proj, `Claude AI usage limit reached|${Z("2026-12-07T14:00:00Z") / 1000}`),
+    limitLine("2026-12-07T15:00:00Z", SID_A, proj, "Weekly limit reached ∙ resets Dec 12, 1pm (UTC)"),
+  ];
+  const b: string[] = [line({ ts: "2026-12-07T13:59:00Z", sid: SID_B, cwd: "C:\\elsewhere\\b", id: "r3", model: S45, i: 300, o: 700 }, scale)];
+  // Which account: only oauthAccount's id and email are read, never tokens.
+  const acct = JSON.stringify({ numStartups: 1, oauthAccount: { accountUuid: ACCOUNT, emailAddress: "dev@example.com", organizationName: "Example" } }, null, 2);
+  await invoke("rex_write_text_file", { path: `${root}\\.claude.json`, contents: acct });
+  // A second machine's transcripts (the test shell reads them when
+  // REX4W_TEST_SHELL_CLAUDE_HOME points here), same account.
+  const c: string[] = [
+    line({ ts: "2026-12-07T14:25:00Z", sid: SID_C, cwd: "/home/dev/api", id: "c1", model: S45, i: 500, o: 900, cr: 30000, cw5: 4000 }, scale),
+    line({ ts: "2026-12-07T15:05:00Z", sid: SID_C, cwd: "/home/dev/api", id: "c2", model: S45, i: 300, o: 1200, cr: 42000 }, scale),
+  ];
+  await invoke("rex_write_text_file", { path: `${base}\\claude2\\projects\\-home-dev-api\\${SID_C}.jsonl`, contents: c.join("\n") + "\n" });
+  await invoke("rex_write_text_file", { path: `${base}\\claude2\\.claude.json`, contents: acct });
+  await invoke("rex_write_text_file", { path: fileA, contents: a.join("\n") + "\n" });
+  await invoke("rex_write_text_file", { path: fileB, contents: b.join("\n") + "\n" });
+  return { proj, fileA, fileB, b, bin: `${base}\\bin\\claude.exe` };
+}
+
+const near = (a: number | undefined, b: number) => a !== undefined && Math.abs(a - b) < 1e-9;
+
+async function until(f: () => boolean, ms: number, sleep: (ms: number) => Promise<unknown>) {
+  const end = Date.now() + ms;
+  while (Date.now() < end) {
+    if (f()) return true;
+    await sleep(200);
+  }
+  return f();
+}
+
+/** Start a pane running the fake claude in the project folder; returns its block. */
+async function fakeClaude(c: Ctx, proj: string, bin: string) {
+  await c.newSession("local", "rex4w-test-u");
+  await c.sleep(2500);
+  const cur = c.current()!;
+  const block = c.activeWindow()?.focused_block_id ?? leaves(c.activeWindow()!.layers[0].layout)[0].block_id;
+  await rex.call("local", "com.superlogical.terminal.write", {
+    session_id: cur.session_id,
+    block_id: block,
+    args: { data: `Set-Location '${proj}'; & '${bin}' /t 600 /nobreak\r` },
+  });
+  return { session: cur.session_id, block };
+}
+
+export async function autotestU(name: string, report: Record<string, any>, c: Ctx) {
+  const checks: Record<string, boolean> = {};
+  report.checks = checks;
+  const ok = (k: string, v: boolean) => (checks[k] = v);
+  const sleep = c.sleep;
+
+  // The transcript root (REX4W_CLAUDE_HOME) as the Rust side sees it.
+  const first = await invoke<Summary>("usage_claude", { server: "local", nowMs: NOW, dayStartMs: DAY_START });
+  const root = first.root;
+  report.root = root;
+  if (!root || !/rex4w-test-u/i.test(root)) throw new Error(`unexpected transcript root ${root}`);
+
+  if (name.startsWith("u-shot:")) return shot(name, report, c, root);
+
+  // ---- 1. resources for This PC appear and update
+  ok("resources: local polled", await until(() => resources.hosts.local?.res?.cpu != null, 15000, sleep));
+  const r1 = resources.hosts.local?.res;
+  const t1 = resources.ticks;
+  await until(() => resources.ticks >= t1 + 2, 12000, sleep);
+  const r2 = resources.hosts.local?.res;
+  report.resources = { cpu: r2?.cpu, mem_used: r2?.mem_used, mem_total: r2?.mem_total, cores: r2?.cores, history: resources.hosts.local?.cpu.length };
+  ok("resources: numbers", !!r2 && r2.mem_total > 0 && r2.mem_used > 0 && r2.mem_used < r2.mem_total && r2.cores > 0 && r2.cpu! >= 0 && r2.cpu! <= 100);
+  ok("resources: update", !!r1 && !!r2 && r2.at > r1.at && (resources.hosts.local?.cpu.length ?? 0) >= 3);
+  ok("sidebar meter shown", !!document.querySelector('[data-meter="local"] [data-cpu]'));
+
+  // ---- 2. parse the fixture with exact numbers
+  const fx = await writeFixture(root, 1);
+  invoke("usage_forget", { server: "local" });
+  claude.clock = { now: NOW, dayStart: DAY_START };
+  await claude.refresh("local");
+  const s = claude.hosts.local.sum!;
+  report.summary = { today: s.today, week: s.week, block: s.block, weekly: s.weekly, limits: s.limits, records: s.records, files: s.files, error: s.error };
+  ok("parse: records (dedupe)", s.records === 5);
+  ok("parse: account", s.account?.uuid === ACCOUNT);
+  ok("parse: today tokens", s.today.input === 900 && s.today.output === 2300 && s.today.cache_read === 70000 && s.today.cache_write === 1000 && s.today.messages === 3);
+  ok("parse: today cost", near(s.today.cost, 0.0994));
+  ok("parse: week", tokensOf(s.week) === 87700 && near(s.week.cost, 0.1204) && s.week.messages === 4);
+  ok("5h window", s.block?.start === Z("2026-12-07T14:00:00Z") && s.block?.end === Z("2026-12-07T19:00:00Z") && s.block.active && tokensOf(s.block.totals) === 21000 && near(s.block.totals.cost, 0.027));
+  ok("weekly window (estimate)", s.weekly?.start === Z("2026-12-05T12:00:00Z") && s.weekly?.end === Z("2026-12-12T12:00:00Z") && near(s.weekly.totals.cost, 0.1204));
+  const sa = s.sessions.find((x) => x.id === SID_A);
+  const sb = s.sessions.find((x) => x.id === SID_B);
+  ok("per session", !!sa && !!sb && near(sa.totals.cost, 0.1108) && near(sb.totals.cost, 0.0114) && near(sa.window.cost, 0.027) && near(sa.today.cost, 0.088));
+  ok("limits read", s.limits.length === 2 && s.limits.some((l) => l.reset_ms === Z("2026-12-07T14:00:00Z")) && s.limits.some((l) => l.kind === "weekly"));
+  const rs = claude.resets("local");
+  report.resets = rs;
+  const five = rs.find((r) => r.kind === "5h");
+  const week = rs.find((r) => r.kind === "weekly");
+  ok("5h reset: estimate (past limit ignored)", !!five && !five.exact && five.end === Z("2026-12-07T19:00:00Z"));
+  ok("weekly reset: exact from limit text", !!week && week.exact && week.end === Z("2026-12-12T13:00:00Z"));
+  ok("reset text parsing", parseResetText("5-hour limit reached ∙ resets 3pm (UTC)", Z("2026-12-07T10:00:00Z")) === Z("2026-12-07T15:00:00Z") &&
+    parseResetText("resets 9:30am (UTC)", Z("2026-12-07T10:00:00Z")) === Z("2026-12-08T09:30:00Z"));
+  ok("matchPanes", (() => {
+    const m = matchPanes([{ key: "x|1|b", cwd: "C:\\P\\" }, { key: "x|1|a", cwd: "c:\\p" }], [
+      { ...sa!, id: "old", cwd: "C:\\p", last: 1 },
+      { ...sa!, id: "new", cwd: "C:/P", last: 2 },
+    ] as USession[]);
+    return m["x|1|a"]?.id === "new" && m["x|1|b"]?.id === "old";
+  })());
+
+  // ---- 3. incremental read: append a line, only its bytes are read
+  const before = s.bytes_read;
+  const added = line({ ts: "2026-12-07T15:00:00Z", sid: SID_B, cwd: "C:\\elsewhere\\b", id: "r7", model: S45, i: 10, o: 10 }, 1) + "\n";
+  await invoke("rex_write_text_file", { path: fx.fileB, contents: fx.b.join("\n") + "\n" + added });
+  await claude.refresh("local");
+  const s2 = claude.hosts.local.sum!;
+  const addedBytes = new TextEncoder().encode(added).length;
+  report.incremental = { before, after: s2.bytes_read, addedBytes, today: s2.today };
+  ok("incremental: only appended bytes", s2.bytes_read - before === addedBytes);
+  ok("incremental: totals update", s2.today.messages === 4 && s2.today.input === 910 && near(s2.today.cost, 0.0994 + 0.00018));
+  await claude.refresh("local");
+  ok("incremental: unchanged file not read", claude.hosts.local.sum!.bytes_read === s2.bytes_read);
+
+  // ---- 4. the remote-shell path (Git's sh standing in for ssh), same files
+  try {
+    await invoke("usage_resources", { server: "shell:test", pids: [] });
+    await sleep(1200);
+    const rr = await invoke<any>("usage_resources", { server: "shell:test", pids: [] });
+    await claude.refresh("shell:test");
+    const rc = claude.hosts["shell:test"].sum!;
+    report.shell = { cpu: rr.cpu, mem_total: rr.mem_total, os: rr.os, today: rc.today, files: rc.files, error: rc.error, root: rc.root, account: rc.account };
+    ok("shell: resources", rr.mem_total > 0 && rr.cpu != null);
+    ok("shell: transcripts match local", rc.today.messages === 4 && near(rc.today.cost, s2.today.cost) && rc.records === 6);
+    ok("shell: account from .claude.json", rc.account?.uuid === ACCOUNT && rc.account?.email === "dev@example.com");
+    // Both hosts read the same replies: one account, each reply counted once.
+    await claude.refreshAccounts();
+    const acc = claude.accountOf("local");
+    report.account = acc && { account: acc.account, today: acc.today, block: acc.block, hosts: acc.hosts.map((h) => ({ server: h.server, today: h.today.messages, block: h.block.cost })) };
+    ok("account: hosts merged", claude.accounts.length === 1 && acc?.account?.uuid === ACCOUNT && acc.hosts.length === 2 && claude.accountOf("shell:test") === acc);
+    ok("account: replies deduped across hosts", acc?.today.messages === 4 && near(acc.today.cost, s2.today.cost));
+    ok("account: 5h window", acc?.block?.start === Z("2026-12-07T14:00:00Z") && claude.resets("shell:test").find((r) => r.kind === "5h")?.end === Z("2026-12-07T19:00:00Z"));
+  } catch (e) {
+    report.shell = `${e}`;
+  }
+
+  // ---- 5. per-pane match: a pane running "claude" in the project folder
+  const fc = await fakeClaude(c, fx.proj, fx.bin);
+  report.pane = fc;
+  const matched = await until(() => claude.pane("local", fc.session, fc.block)?.id === SID_A, 20000, sleep);
+  report.paneFg = procs.get("local", fc.session, fc.block)?.fg;
+  ok("pane matched to session", matched);
+  ok("pane header badge", await until(() => !!document.querySelector(`.panes .ph[data-block="${fc.block}"] [data-pane-usage="${SID_A}"]`), 5000, sleep));
+  // Per-pane process tree numbers.
+  const un = resources.want("local");
+  paneIndex.stale("local");
+  resources.kick();
+  ok("pane resources", await until(() => !!resources.hosts.local?.panes.find((p) => p.block === fc.block && p.mem > 0 && p.count >= 2), 15000, sleep));
+  report.paneRes = resources.hosts.local?.panes.find((p) => p.block === fc.block);
+  un();
+
+  // ---- 6. hover card and dashboard
+  ok("server rows: no Claude quota", !document.querySelector('[data-meter] [data-window], [data-meter] .r2'));
+  ok("sidebar: one account meter", await until(() => document.querySelectorAll("[data-account-meter]").length === 1, 8000, sleep));
+  const line1 = document.querySelector<HTMLElement>(`[data-account-meter="${ACCOUNT}"] .line`);
+  line1?.click();
+  await until(() => !!document.querySelector('[data-account-card] [data-window="5h"] [data-reset]'), 4000, sleep);
+  const resetEl = document.querySelector<HTMLElement>('[data-account-card] [data-window="5h"] [data-reset]');
+  ok("card: 5h reset shown", resetEl?.dataset.reset === `${Z("2026-12-07T19:00:00Z")}`);
+  ok("card: exact weekly chip", !!document.querySelector('[data-account-card] [data-window="weekly"] .chip.exact'));
+  ok("card: device count", document.querySelector<HTMLElement>("[data-account-card] [data-devices]")?.dataset.devices === "2");
+  line1?.click();
+  await c.openDash();
+  [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.trim() === "Usage")?.click();
+  ok("dashboard: session row with pane", await until(() => document.querySelector<HTMLElement>(`tr[data-usage-session="${SID_A}"]`)?.dataset.pane === fc.block, 8000, sleep));
+  ok("dashboard: account card", !!document.querySelector(`.hostcard [data-usage-account="${ACCOUNT}"]`));
+  // shell:test read only replies local already counted, so it has no share of its own.
+  ok("dashboard: by device", !!document.querySelector('.hostcard [data-device="local"]') && !document.querySelector('.hostcard [data-device="shell:test"]'));
+  c.closeDash();
+
+  // ---- 7. polling stops while the window is hidden
+  const w = getCurrentWindow();
+  await w.hide();
+  await sleep(2500);
+  const rt = resources.ticks;
+  const ct = claude.ticks;
+  await sleep(7000);
+  report.hidden = { visible: visibility.visible, resTicks: resources.ticks - rt, claudeTicks: claude.ticks - ct };
+  ok("paused while hidden", !visibility.visible && resources.ticks === rt && claude.ticks === ct);
+  await w.show();
+  ok("resumes when shown", await until(() => resources.ticks > rt, 8000, sleep));
+
+  // Clean up the test session.
+  await rex.call("local", "session.destroy", { session_id: fc.session }).catch(() => {});
+  claude.clock = null;
+  report.ok = Object.values(checks).every(Boolean);
+}
+
+/** Screenshot setup: a bigger fixture, a fake Claude pane, then the card or the dashboard. */
+async function shot(name: string, report: Record<string, any>, c: Ctx, root: string) {
+  const [, theme = "dark", what = "card"] = name.split(":");
+  await settingsReady();
+  setSetting("appearance.theme", theme as ThemePref);
+  setSetting("appearance.backdrop", "solid");
+  const fx = await writeFixture(root, 420);
+  invoke("usage_forget", { server: "local" });
+  claude.clock = { now: NOW, dayStart: DAY_START };
+  await claude.refresh("local");
+  // The test shell stands in for a second machine on the same account.
+  await invoke("usage_forget", { server: "shell:test" });
+  await claude.refresh("shell:test").catch(() => {});
+  const fc = await fakeClaude(c, fx.proj, fx.bin);
+  await until(() => claude.pane("local", fc.session, fc.block)?.id === SID_A, 20000, c.sleep);
+  // A second pane next to it, for a fuller view.
+  await c.act("session.new_split", { block_id: fc.block, direction: "horizontal", layout: { block: { flavor: "com.superlogical.terminal.shell" } } });
+  await c.sleep(2500);
+  await until(() => (resources.hosts.local?.cpu.length ?? 0) >= 12, 45000, c.sleep);
+  if (what === "card") {
+    document.querySelector<HTMLElement>('[data-meter="local"] .line')?.click();
+    await until(() => (resources.hosts.local?.panes.filter((p) => p.cpu != null).length ?? 0) > 1, 15000, c.sleep);
+  } else if (what === "account") {
+    await until(() => !!document.querySelector("[data-account-meter] .line"), 15000, c.sleep);
+    document.querySelector<HTMLElement>("[data-account-meter] .line")?.click();
+  } else {
+    await c.openDash();
+    await c.sleep(300);
+    [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.trim() === "Usage")?.click();
+  }
+  await c.sleep(1500);
+  report.theme = document.documentElement.dataset.theme;
+  const card = document.querySelector<HTMLElement>("[data-usage-card], [data-account-card]");
+  report.layout = { inner: [innerWidth, innerHeight], dpr: devicePixelRatio, card: card ? [card.offsetTop, card.offsetHeight, card.getBoundingClientRect().top, card.style.cssText] : null };
+  report.ready = true;
+}

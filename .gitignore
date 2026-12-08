@@ -1,0 +1,21 @@
+.DS_Store
+Thumbs.db
+node_modules/
+/build/
+/dist/
+/.svelte-kit/
+/package/
+target/
+/src-tauri/gen/
+.env
+.env.*
+!.env.example
+vite.config.js.timestamp-*
+vite.config.ts.timestamp-*
+*.log
+*.tmp
+
+# Self-test and capture leftovers
+out.txt
+err.txt
+/scratch/

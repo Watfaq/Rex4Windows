@@ -1,0 +1,133 @@
+<div align="center">
+
+<img src="assets/icon/icon-256.png" width="96" alt="Rex4Windows icon">
+
+# Rex4Windows
+
+**A native-feeling Windows client for [Rex](https://www.superlogical.com/rex/docs), the terminal multiplexer by Superlogical.**
+
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+![Platform: Windows 10/11](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
+![Built with Tauri + Rust](https://img.shields.io/badge/built%20with-Tauri%202%20%2B%20Rust-24C8DB)
+![Svelte 5 + xterm.js](https://img.shields.io/badge/UI-Svelte%205%20%2B%20xterm.js-FF3E00)
+
+<img src="docs/images/main-dark.png" alt="Rex4Windows: sessions on three servers in the sidebar, tabs in the title bar, a tab split into three panes" width="900">
+
+</div>
+
+Rex4Windows is an **unofficial, community-built** Windows client for Rex. It is not affiliated
+with or endorsed by Superlogical. It connects to Rex servers on your PC, in WSL, over SSH or over
+HTTP, and shows their sessions with tabs in the title bar, split panes and a sidebar, so the
+terminals you leave running on a server are one click away from a Windows desktop.
+
+<div align="center">
+<img src="docs/images/demo.gif" alt="Switching tabs, splitting a pane, the command palette and the agent dashboard" width="800">
+</div>
+
+## Features
+
+- **Tabs in the title bar, splits, zoom.** Rename tabs and panes by double-clicking, drag panes
+  between tabs and sessions, Ctrl+Tab through recent places.
+- **Several servers at once.** This PC (named pipe), WSL distros, `ssh://user@host` (key login,
+  the same way the `rex` CLI does it) and `http(s)://host:port`, each with its own sessions in
+  the sidebar.
+- **Agent dashboard.** Programs that report their status with Rex's OSC 7501 sequence (coding
+  agents, builds, test runners) show as working, waiting for you, done or failed, on every server.
+  Click a row to jump to its pane; a toast and the tray tell you when something waits.
+- **Usage at a glance.** CPU and memory per server and per pane, and Claude Code token use and
+  estimated cost with its 5-hour and weekly reset windows, read from Claude Code's own transcripts
+  on each host (no credentials, no Anthropic API calls).
+- **Your SSH keys everywhere.** Terminals use this PC's SSH agent (1Password, Windows OpenSSH), on
+  This PC, inside WSL tabs (a socket in the distro) and, forwarded per session, on SSH servers,
+  so `git push` just works. Splitting a WSL pane opens the same distro.
+- **Icons that tell you where you are**: the OS of each server, and the program or coding agent
+  in each session, tab and pane.
+- **Undo close.** Ctrl+Shift+T brings back a closed pane, tab or session for about a minute.
+- **Broadcast input** to several panes, **command palette** (Ctrl+Shift+P) with your Rex actions
+  and key bindings, **scrollback search** and **export** (text, ANSI or HTML).
+- **Files and ports.** Browse a remote pane's folder, upload by dropping files, download with a
+  click; see the ports a session listens on and open or forward them.
+- **Workspace templates**, **Program Resume** rules, a **server panel** (status, forwards, hosts,
+  pairing, logs).
+- **Clipboard like Windows Terminal**: Ctrl+C copies a selection (else interrupts), Ctrl+V pastes,
+  Ctrl+Shift+C/V and Ctrl/Shift+Insert, right-click menu, a confirmation for multi-line pastes. Paste a screenshot or files copied in
+  Explorer and their paths go in (as WSL sees them, or uploaded to a remote server), handy for
+  coding agents.
+- **Looks at home on Windows**: light, dark or follow the system, optional Mica backdrop, the
+  Windows accent color, and a font option for Chinese (and other CJK) text.
+
+| Agent dashboard | Command palette |
+|---|---|
+| <img src="docs/images/dash-dark.png" alt="Agent dashboard" width="440"> | <img src="docs/images/palette-light.png" alt="Command palette" width="440"> |
+| **One title bar per tab** | **Pane and session menu** |
+| <img src="docs/images/split2-dark.png" alt="Two panes sharing one title bar with a pane map" width="440"> | <img src="docs/images/menu-dark.png" alt="More menu" width="440"> |
+| **Settings** | |
+| <img src="docs/images/settings-dark.png" alt="Settings" width="440"> | |
+
+Light and dark:
+
+<img src="docs/images/light-dark.png" alt="The same window in the light and dark themes" width="900">
+
+More detail, including the Rex API calls behind each feature: [docs/FEATURES.md](docs/FEATURES.md).
+
+## Requirements
+
+- Windows 10 or 11 (x64) with the [WebView2 runtime](https://developer.microsoft.com/microsoft-edge/webview2/)
+  (preinstalled on Windows 11 and current Windows 10).
+- A **Rex server**: installed on this PC (the client finds it over its named pipe), or reachable
+  over SSH or HTTP. Rex itself comes from Superlogical: <https://www.superlogical.com/rex/docs>.
+  Tested with Rex 1.0.1.
+
+## Install
+
+Download the installer (`Rex4Windows_<version>_x64-setup.exe`) or the portable zip from
+[GitHub Releases](https://github.com/watfaq/Rex4Windows/releases). The builds are not code-signed
+yet, so Windows SmartScreen may ask you to confirm the first start.
+
+## Build from source
+
+You need [Node.js](https://nodejs.org/) 22 or later and [Rust](https://rustup.rs/) (stable, MSVC
+toolchain with the Visual Studio C++ build tools).
+
+```powershell
+git clone https://github.com/watfaq/Rex4Windows
+cd Rex4Windows
+npm ci
+npx tauri build --no-bundle          # -> src-tauri\target\release\rex4windows.exe
+npx tauri build --bundles nsis       # also builds the NSIS installer
+npm run tauri dev                    # run with hot reload while developing
+```
+
+`scripts\install-release.ps1` copies the release exe to `%LOCALAPPDATA%\Programs\Rex4Windows`
+and (re)starts it; sessions live on the Rex server, so restarting the window loses nothing.
+
+## Tests
+
+`cd src-tauri; cargo test --lib` runs the protocol unit tests. The UI tests itself: with
+`REX4W_AUTOTEST=<scenario>` the app drives a scripted scenario against a throwaway Rex server,
+off-screen and without touching your settings or servers. See [docs/TESTING.md](docs/TESTING.md).
+The README images are generated the same way, from made-up data
+([scripts/readme-images](scripts/readme-images)).
+
+## Known limitations and roadmap
+
+- SSH servers need key login without a prompt (an agent such as the Windows OpenSSH agent).
+- File transfer uses the `rex` CLI (`rex cp`), so it doesn't work with servers inside WSL yet.
+- A Rex server inside WSL is supported but has had little testing.
+- Mica can't be seen in screenshots, and only applies on Windows 11.
+- No code signing or auto-update yet; both are on the roadmap, along with a winget package.
+- Built against Rex 1.0.1 (API revision 31); newer servers should work, older ones may not.
+
+Issues and pull requests are welcome.
+
+## Disclaimer
+
+Rex4Windows is an independent project. It is not made, affiliated with, or endorsed by
+Superlogical. "Rex" is used only to say which server this client works with; the Rex4Windows
+icon is our own and is not Rex's logo. The client talks to Rex servers through their public API;
+Rex's documentation is at <https://www.superlogical.com/rex/docs>, and a running server serves
+its API reference at `/api/help` and `/llms.txt`.
+
+## License
+
+[MIT](LICENSE) © 2026 watfaq contributors

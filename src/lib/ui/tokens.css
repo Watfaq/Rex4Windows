@@ -1,0 +1,296 @@
+/*
+ * Rex4Windows design tokens (Fluent / Windows 11 flavored).
+ *
+ * Theme: <html data-theme="light|dark"> (set by settings.svelte.ts from the
+ * system theme or the manual override). Backdrop: <html data-backdrop="mica|solid">
+ * (mica = the window is transparent and Windows draws Mica behind it).
+ *
+ * Naming: --bg-* surfaces, --fill-* control fills, --stroke-* borders,
+ * --text-* foregrounds, --accent-*, --ok/--warn/--err status, --sp-* spacing,
+ * --r-* radii, --fs-* type sizes, --dur-* and --ease-* motion.
+ */
+
+:root {
+  /* Type */
+  --font-cjk: "Microsoft YaHei UI"; /* set from Settings (appearance.cjkFont) */
+  --font-ui: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", var(--font-cjk), "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", var(--font-cjk), "Microsoft YaHei UI", system-ui, sans-serif;
+  --font-mono: "Cascadia Mono", "Cascadia Code", Consolas, var(--font-cjk), "Microsoft YaHei UI", monospace;
+  --fs-caption: 12px;
+  --fs-body: 13px;
+  --fs-body-strong: 13px;
+  --fs-subtitle: 15px;
+  --fs-title: 20px;
+  --lh-body: 18px;
+  --fw-regular: 400;
+  --fw-semibold: 600;
+
+  /* Spacing (4px grid) */
+  --sp-1: 2px;
+  --sp-2: 4px;
+  --sp-3: 6px;
+  --sp-4: 8px;
+  --sp-5: 12px;
+  --sp-6: 16px;
+  --sp-7: 20px;
+  --sp-8: 24px;
+  --sp-9: 32px;
+
+  /* Radii */
+  --r-sm: 4px; /* controls, list items */
+  --r-md: 6px;
+  --r-lg: 8px; /* cards, flyouts, dialogs, tabs */
+  --r-full: 999px;
+
+  /* Sizes */
+  --control-h: 30px;
+  --control-h-sm: 24px;
+  --sidebar-w: 240px;
+  --tabbar-h: 40px; /* also the title bar */
+  --pane-header-h: 22px;
+
+  /* Motion */
+  --dur-fast: 83ms;
+  --dur-normal: 167ms;
+  --dur-slow: 250ms;
+  --ease-out: cubic-bezier(0, 0, 0, 1); /* Fluent "decelerate" */
+  --ease-in: cubic-bezier(1, 0, 1, 1);
+  --ease-std: cubic-bezier(0.33, 0, 0.67, 1);
+
+  /* Status (dark values; light below) */
+  --ok: #6ccb5f;
+  --warn: #fce100;
+  --err: #ff99a4;
+  --info: var(--accent);
+  --ok-bg: #393d1b;
+  --warn-bg: #433519;
+  --err-bg: #442726;
+  --info-bg: #2b2b2b;
+  --dot-ok: #6ccb5f;
+  --dot-warn: #f7c948;
+  --dot-err: #ff6b77;
+  --dot-off: #8a8a8a;
+
+  /* Usage meters: CPU uses the accent; memory and Claude Code have their own hues. */
+  --meter-mem: #b794f6;
+  --meter-claude: #e8916f;
+  --meter-track: rgba(255, 255, 255, 0.1);
+}
+
+/* ----------------------------------------------------------------- dark */
+:root,
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  /* Windows accent (overridden at runtime from the system palette: light2/dark1) */
+  --accent: var(--sys-accent-light2, #60cdff);
+  --accent-hover: color-mix(in srgb, var(--accent) 90%, black);
+  --accent-pressed: color-mix(in srgb, var(--accent) 80%, black);
+  --accent-subtle: color-mix(in srgb, var(--accent) 22%, transparent);
+  --on-accent: #000;
+
+  --bg-solid: #1c1c1c; /* window base when there's no Mica */
+  --bg-app: var(--bg-solid);
+  --bg-layer: rgba(58, 58, 58, 0.3); /* content layer on the backdrop */
+  --bg-layer-solid: #282828;
+  --bg-card: rgba(255, 255, 255, 0.05);
+  --bg-flyout: #262626;
+  --bg-dialog: #2b2b2b;
+  --bg-smoke: rgba(0, 0, 0, 0.3);
+  --bg-term: #181818;
+
+  --fill-control: rgba(255, 255, 255, 0.061);
+  --fill-control-hover: rgba(255, 255, 255, 0.084);
+  --fill-control-pressed: rgba(255, 255, 255, 0.033);
+  --fill-subtle: transparent;
+  --fill-subtle-hover: rgba(255, 255, 255, 0.061);
+  --fill-subtle-pressed: rgba(255, 255, 255, 0.042);
+  --fill-selected: rgba(255, 255, 255, 0.07);
+  --fill-input: rgba(255, 255, 255, 0.061);
+  --fill-input-focus: #1f1f1f;
+
+  --stroke-card: rgba(255, 255, 255, 0.07);
+  --stroke-control: rgba(255, 255, 255, 0.07);
+  --stroke-control-strong: rgba(255, 255, 255, 0.09);
+  --stroke-divider: rgba(255, 255, 255, 0.084);
+  --stroke-surface: rgba(255, 255, 255, 0.1);
+  --stroke-focus: #fff;
+
+  --text-1: #ffffff;
+  --text-2: rgba(255, 255, 255, 0.786);
+  --text-3: rgba(255, 255, 255, 0.544);
+  --text-disabled: rgba(255, 255, 255, 0.363);
+
+  --shadow-flyout: 0 0 0 0.5px rgba(0, 0, 0, 0.4), 0 8px 24px rgba(0, 0, 0, 0.36);
+  --shadow-dialog: 0 32px 64px rgba(0, 0, 0, 0.37), 0 2px 21px rgba(0, 0, 0, 0.37);
+  --shadow-card: 0 2px 4px rgba(0, 0, 0, 0.13);
+}
+
+/* ----------------------------------------------------------------- light */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --accent: var(--sys-accent-dark1, #005fb8);
+  --accent-hover: color-mix(in srgb, var(--accent) 90%, white);
+  --accent-pressed: color-mix(in srgb, var(--accent) 80%, white);
+  --accent-subtle: color-mix(in srgb, var(--accent) 14%, transparent);
+  --on-accent: #fff;
+
+  --bg-solid: #f4f4f4;
+  --bg-app: var(--bg-solid);
+  --bg-layer: rgba(255, 255, 255, 0.5);
+  --bg-layer-solid: #f9f9f9;
+  --bg-card: rgba(255, 255, 255, 0.7);
+  --bg-flyout: #fcfcfc;
+  --bg-dialog: #ffffff;
+  --bg-smoke: rgba(0, 0, 0, 0.3);
+  --bg-term: #fcfcfc;
+
+  --fill-control: rgba(255, 255, 255, 0.7);
+  --fill-control-hover: rgba(249, 249, 249, 0.5);
+  --fill-control-pressed: rgba(249, 249, 249, 0.3);
+  --fill-subtle: transparent;
+  --fill-subtle-hover: rgba(0, 0, 0, 0.037);
+  --fill-subtle-pressed: rgba(0, 0, 0, 0.024);
+  --fill-selected: rgba(0, 0, 0, 0.055);
+  --fill-input: rgba(255, 255, 255, 0.7);
+  --fill-input-focus: #ffffff;
+
+  --stroke-card: rgba(0, 0, 0, 0.058);
+  --stroke-control: rgba(0, 0, 0, 0.058);
+  --stroke-control-strong: rgba(0, 0, 0, 0.162);
+  --stroke-divider: rgba(0, 0, 0, 0.08);
+  --stroke-surface: rgba(0, 0, 0, 0.08);
+  --stroke-focus: rgba(0, 0, 0, 0.896);
+
+  --text-1: rgba(0, 0, 0, 0.896);
+  --text-2: rgba(0, 0, 0, 0.606);
+  --text-3: rgba(0, 0, 0, 0.446);
+  --text-disabled: rgba(0, 0, 0, 0.361);
+
+  --ok: #0f7b0f;
+  --warn: #9d5d00;
+  --err: #c42b1c;
+  --ok-bg: #dff6dd;
+  --warn-bg: #fff4ce;
+  --err-bg: #fde7e9;
+  --info-bg: #f6f6f6;
+  --dot-ok: #13a10e;
+  --dot-warn: #e8a400;
+  --dot-err: #d13438;
+  --dot-off: #9e9e9e;
+  --meter-mem: #8661c5;
+  --meter-claude: #c4603d;
+  --meter-track: rgba(0, 0, 0, 0.09);
+
+  --shadow-flyout: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.12);
+  --shadow-dialog: 0 32px 64px rgba(0, 0, 0, 0.19), 0 2px 21px rgba(0, 0, 0, 0.15);
+  --shadow-card: 0 2px 4px rgba(0, 0, 0, 0.04);
+}
+
+/* With Mica the page is see-through, so Windows' backdrop shows. */
+:root[data-backdrop="mica"] {
+  --bg-app: transparent;
+}
+:root[data-backdrop="solid"] {
+  --bg-layer: var(--bg-layer-solid);
+}
+
+/* ----------------------------------------------------------------- base */
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  background: var(--bg-app);
+  color: var(--text-1);
+  font-family: var(--font-ui);
+  font-size: var(--fs-body);
+  line-height: var(--lh-body);
+  -webkit-font-smoothing: antialiased;
+  user-select: none;
+  cursor: default;
+}
+
+input,
+textarea,
+select,
+button {
+  font: inherit;
+  color: inherit;
+}
+
+input,
+textarea {
+  user-select: text;
+}
+
+/* Thin Windows 11 style scrollbars */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+::-webkit-scrollbar-thumb {
+  background: transparent;
+  border: 4px solid transparent;
+  border-radius: var(--r-full);
+  background-clip: padding-box;
+}
+:hover::-webkit-scrollbar-thumb {
+  background-color: var(--text-3);
+}
+::-webkit-scrollbar-thumb:hover {
+  border-width: 3px;
+}
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+:focus-visible {
+  outline: 2px solid var(--stroke-focus);
+  outline-offset: 1px;
+}
+
+::selection {
+  background: var(--accent-subtle);
+}
+
+@keyframes rex-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+@keyframes rex-pop-in {
+  from {
+    opacity: 0;
+    transform: translateY(4px) scale(0.98);
+  }
+}
+@keyframes rex-slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(12px);
+  }
+}
+@keyframes rex-pulse {
+  50% {
+    opacity: 0.35;
+  }
+}
+@keyframes rex-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --dur-fast: 0ms;
+    --dur-normal: 0ms;
+    --dur-slow: 0ms;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0ms !important;
+  }
+}
