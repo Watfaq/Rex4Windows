@@ -1,20 +1,25 @@
 <script lang="ts" module>
-  export type SideTab = "files" | "drawer" | "ports";
+  export type SideTab = "files" | "drawer" | "ports" | "prs" | "changes";
 </script>
 
 <script lang="ts">
   // Right-hand panel of the session view: remote files of the focused pane's
-  // machine, the pane drawer (parked panes), and listening ports.
+  // machine, the pane drawer (parked panes), listening ports, and the tab's
+  // pull requests.
   import { onMount } from "svelte";
   import type { ServerInfo } from "$lib/rex";
-  import Segmented from "$lib/ui/Segmented.svelte";
   import IconButton from "$lib/ui/IconButton.svelte";
   import Icon from "$lib/ui/Icon.svelte";
   import Button from "$lib/ui/Button.svelte";
   import { notify } from "$lib/notify.svelte";
   import FileBrowser from "./FileBrowser.svelte";
+  import Splitter from "$lib/ui/Splitter.svelte";
+  import { settings, defaults, setSetting } from "$lib/settings.svelte";
   import { listParked, unpark, closeParked, type Parked } from "./drawer";
   import { portState, sessionPorts, loadSessionPorts, reachPort, procName } from "./ports.svelte";
+  import PrPanel from "$lib/PrPanel.svelte";
+  import ChangesPanel from "$lib/ChangesPanel.svelte";
+  import { prs } from "$lib/pr.svelte";
 
   type Props = {
     server: ServerInfo;
@@ -24,9 +29,14 @@
     revision: number;
     tab: SideTab;
     blockLabel: (block: string) => string;
+    /** The tab's panes, focused first (its pull requests). */
+    tabBlocks: string[];
+    /** The tab (window) shown: PRs hidden from its list are kept per tab. */
+    win?: string;
     onclose: () => void;
   };
-  let { server, session, block, revision, tab = $bindable(), blockLabel, onclose }: Props = $props();
+  let { server, session, block, revision, tab = $bindable(), blockLabel, tabBlocks, win, onclose }: Props = $props();
+  const prCount = $derived(prs.ofPanes(server.id, session, tabBlocks).filter((p) => !(settings["prs.hidden"][`${server.id}|${session}|${win ?? ""}`] ?? []).includes(p.pr.url)).length);
 
   let parked = $state<Parked[]>([]);
   let drawerError = $state("");
@@ -66,17 +76,17 @@
   });
 </script>
 
-<aside class="side">
+<aside class="side" style="width:{settings['layout.panelWidth']}px">
+  <Splitter side="left" label="Panel width" width={settings["layout.panelWidth"]} min={220} max={Math.max(320, Math.round(innerWidth * 0.6))} initial={defaults["layout.panelWidth"]} onwidth={(w, save) => (save ? setSetting("layout.panelWidth", w) : (settings["layout.panelWidth"] = w))} />
   <header>
-    <Segmented
-      bind:value={tab}
-      label="Side panel"
-      options={[
-        { value: "files", label: "Files", icon: "folder" },
-        { value: "drawer", label: `Drawer${parked.length ? ` ${parked.length}` : ""}`, icon: "drawer" },
-        { value: "ports", label: "Ports", icon: "plug" },
-      ]}
-    />
+    <!-- Fits the narrowest panel: the page shown has its name, the others an icon, a count and a tooltip. -->
+    <div class="tabs" role="tablist" aria-label="Side panel">
+      {#each [{ value: "prs", label: "PRs", icon: "diff", n: prCount }, { value: "changes", label: "Changes", icon: "edit", n: 0 }, { value: "files", label: "Files", icon: "folder", n: 0 }, { value: "drawer", label: "Drawer", icon: "drawer", n: parked.length }, { value: "ports", label: "Ports", icon: "plug", n: 0 }] as const as o (o.value)}
+        <button type="button" role="tab" aria-selected={tab === o.value} class:on={tab === o.value} title={o.label} data-side-tab={o.value} onclick={() => (tab = o.value)}>
+          <Icon name={o.icon} size={14} />{#if tab === o.value}<span>{o.label}</span>{/if}{#if o.n}<span class="n">{o.n}</span>{/if}
+        </button>
+      {/each}
+    </div>
     <span class="grow"></span>
     <IconButton icon="dismiss" size="sm" label="Close panel" onclick={onclose} />
   </header>
@@ -88,7 +98,7 @@
       {#if drawerError}<div class="msg err">{drawerError}</div>{/if}
       <ul>
         {#each parked as b (b.block_id)}
-          <li class="card">
+          <li class="card" data-parked={b.block_id}>
             <Icon name="terminal" size={14} />
             <div class="what">
               <div class="t">{b.label || b.block_id.slice(-6)}</div>
@@ -98,9 +108,17 @@
             <IconButton icon="dismiss" size="sm" label="Close (end its program)" onclick={() => closeParked(server.id, session, b.block_id).then(refreshDrawer)} />
           </li>
         {:else}
-          <li class="msg">No parked panes. Park one from its ⋯ menu or the command palette.</li>
+          <li class="msg" data-drawer-empty>
+            No parked panes. Parking takes a pane out of its tab while its program keeps running; bring it back here when you need it. To park one:
+            right-click in the pane and choose Park in drawer, or press {settings["keys.park"]}, or right-click a tab for Park tab in drawer.
+            A tab with one pane goes into the drawer whole.
+          </li>
         {/each}
       </ul>
+    {:else if tab === "prs"}
+      <PrPanel server={server.id} {session} {win} blocks={tabBlocks} {blockLabel} />
+    {:else if tab === "changes"}
+      <ChangesPanel server={server.id} {session} blocks={tabBlocks} {blockLabel} />
     {:else}
       <p class="hint">TCP ports that programs in this session listen on.</p>
       <ul>
@@ -127,6 +145,7 @@
 
 <style>
   .side {
+    position: relative;
     width: 280px;
     flex: none;
     display: flex;
@@ -146,6 +165,45 @@
   }
   .grow {
     flex: 1;
+  }
+  .tabs {
+    display: flex;
+    gap: 2px;
+    min-width: 0;
+    padding: 2px;
+    border-radius: var(--r-md);
+    background: var(--fill-subtle-hover);
+    border: 1px solid var(--stroke-control);
+  }
+  .tabs button {
+    display: inline-flex;
+    align-items: center;
+    gap: var(--sp-2);
+    height: 26px;
+    padding: 0 var(--sp-3);
+    border: 1px solid transparent;
+    border-radius: var(--r-sm);
+    background: transparent;
+    color: var(--text-2);
+    white-space: nowrap;
+  }
+  .tabs button:hover {
+    color: var(--text-1);
+  }
+  .tabs button.on {
+    background: var(--bg-dialog);
+    color: var(--text-1);
+    border-color: var(--stroke-control);
+  }
+  .tabs .n {
+    min-width: 14px;
+    padding: 0 4px;
+    border-radius: 7px;
+    background: var(--accent, #3b82f6);
+    color: #fff;
+    font-size: 10px;
+    line-height: 14px;
+    text-align: center;
   }
   .body {
     flex: 1;

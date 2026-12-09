@@ -4,6 +4,9 @@ pub mod broadcast;
 pub mod childjob;
 pub mod clip;
 pub mod discovery;
+pub mod git;
+pub mod worktree;
+pub mod files;
 pub mod local;
 pub mod migrate;
 pub mod projects;
@@ -398,6 +401,36 @@ fn register_servers(app: &AppHandle) {
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
+/// Show a self-test's window without ever making it the foreground window: `show()` activates
+/// it, which took keyboard focus from the user's own Rex window while a hidden test started.
+/// Windows is shutting down or restarting: start no more ssh or wsl.exe (they fail with
+/// 0xc0000142 once the desktop is going away, and each failure is an error popup).
+pub fn shutting_down() -> bool {
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SHUTTINGDOWN};
+        return GetSystemMetrics(SM_SHUTTINGDOWN) != 0;
+    }
+    #[allow(unreachable_code)]
+    false
+}
+
+fn show_without_activating(w: &tauri::WebviewWindow) {
+    #[cfg(windows)]
+    if let Ok(h) = w.hwnd() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{GWL_EXSTYLE, GetWindowLongPtrW, SW_SHOWNOACTIVATE, SetWindowLongPtrW, ShowWindow, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW};
+        let hwnd = h.0 as _;
+        // SAFETY: the window's own handle, on the thread that made it (setup).
+        unsafe {
+            let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_NOACTIVATE as isize | WS_EX_TOOLWINDOW as isize);
+            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+        return;
+    }
+    let _ = w.show();
+}
+
 pub fn run() {
     // Self-tests get their own WebView2 profile. A shared one shares state such
     // as the preferred color scheme with the user's open window.
@@ -421,6 +454,7 @@ pub fn run() {
         .setup(|app| {
             register_servers(app.handle());
             agent::start_local();
+            agent::watch_wsl();
             tray::setup(app.handle())?;
             appwin::setup(app.handle());
             // The window starts hidden. Self-tests keep it off-screen, out of the taskbar
@@ -430,9 +464,12 @@ pub fn run() {
                     let _ = w.set_focusable(false);
                     let _ = w.set_skip_taskbar(true);
                     let _ = w.set_position(tauri::PhysicalPosition::new(-32000, -32000));
-                    let _ = w.show();
+                    show_without_activating(&w);
                 } else {
+                    // Created unfocused ("focus": false, so a self-test's window never is); the
+                    // user's own window takes focus as it appears.
                     let _ = w.show();
+                    let _ = w.set_focus();
                 }
             }
             Ok(())
@@ -482,6 +519,23 @@ pub fn run() {
             projects::rex_projects_list_dir,
             projects::rex_projects_reveal,
             projects::rex_projects_resolve,
+            git::rex_git_status,
+            worktree::rex_worktree_info,
+            worktree::rex_worktree_add,
+            worktree::rex_worktree_state,
+            worktree::rex_worktree_remove,
+            git::rex_git_diff,
+            git::rex_pr_info,
+            git::rex_gh_login,
+            git::rex_claude_prs,
+            git::rex_pr_detail,
+            git::rex_pr_diff,
+            git::rex_pr_act,
+            git::rex_pr_threads,
+            git::rex_pr_review,
+            git::rex_pr_check_log,
+            files::rex_file_read,
+            files::rex_file_write,
             broadcast::rex_broadcast_input,
             broadcast::rex_broadcast_stop,
             usage::usage_resources,
@@ -495,6 +549,7 @@ pub fn run() {
             clip::clipboard_write,
             clip::clipboard_paste,
             clip::clipboard_test_image,
+            clip::clipboard_stage_upload,
             usage::usage_forget,
             usage::usage_prices,
         ])

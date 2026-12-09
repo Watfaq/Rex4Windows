@@ -15,6 +15,10 @@ import type TerminalPane from "./TerminalPane.svelte";
 import { blockKind, isWslPane, wsl } from "./progKinds.svelte";
 import { leaves } from "./rex";
 import { copies } from "./termclip";
+import { restore, resumeDir, panesOf, missingWindows, type SNode } from "./restore.svelte";
+import { tabOrigin } from "./tabOrigin.svelte";
+import { toasts } from "./notify.svelte";
+import { claude } from "./usage/claude.svelte";
 
 export type CtxE = {
   server: string;
@@ -275,6 +279,11 @@ async function kinds(c: CtxE, out: Out) {
       await write(c, p4, 'echo "SOCK=[$SSH_AUTH_SOCK] GIT=[$GIT_SSH_COMMAND]"; test -S "$SSH_AUTH_SOCK" && echo SOCKET-OK\r');
       r.wslEnv = await until(() => /SOCK=\[\/.*\.rex4w\/test-\d+\.sock\] GIT=\[ssh\]/.test(screen(p4).replace(/\n/g, "")) && /^SOCKET-OK/m.test(screen(p4)), 15000);
       r.wslScreen = screen(p4).split("\n").filter((l) => /SOCK|GIT/.test(l)).slice(-2);
+      // The listener ends (as when the app is restarted) and leaves its socket: "Connection refused" for this
+      // terminal until the app starts it again at the same path, which it does by itself.
+      await write(c, p4, String.raw`T(){ python3 -c 'import socket,os;s=socket.socket(socket.AF_UNIX);s.connect(os.environ["SSH_AUTH_SOCK"])' 2>/dev/null; }; pkill -KILL -f "rex4w/test-[0-9]*.sock|test-[0-9]*\.sock"; sleep 0.5; T && echo STILL-UP || echo REFUSED-NOW; for i in $(seq 1 30); do T && { echo AGENT-BACK; break; }; sleep 1; done` + "\r");
+      r.wslDown = await until(() => /^REFUSED-NOW/m.test(screen(p4)), 10000);
+      r.wslBack = await until(() => /^AGENT-BACK/m.test(screen(p4)), 40000);
       // A pasted picture: saved as PNG on this PC, its path pasted as WSL sees it.
       const W = window as any;
       const img = await invoke<string>("clipboard_test_image");
@@ -286,7 +295,7 @@ async function kinds(c: CtxE, out: Out) {
       r.pwshImage = await until(() => /\\rex4w-paste\\paste-[\d-]+\.png/.test(screen(p1).replace(/\n/g, "")), 8000);
       delete W.__rexClipboardFiles;
     }
-    r.pass = r.pwsh && r.cmd && r.headerFollows && (!distro || (r.wslRemembered && r.wslPane && /debian|ubuntu|linux|arch|fedora|alpine|opensuse/.test(String(r.wslKind)) && r.wslCell === r.wslKind && r.splitIsWsl && r.splitDistro === distro && r.wslEnv && r.wslImage && r.pwshImage));
+    r.pass = r.pwsh && r.cmd && r.headerFollows && (!distro || (r.wslRemembered && r.wslPane && /debian|ubuntu|linux|arch|fedora|alpine|opensuse/.test(String(r.wslKind)) && r.wslCell === r.wslKind && r.splitIsWsl && r.splitDistro === distro && r.wslEnv && r.wslDown && r.wslBack && r.wslImage && r.pwshImage));
   } finally {
     await destroy(c, sid);
   }
@@ -378,6 +387,255 @@ async function copyTest(c: CtxE, out: Out) {
   }
 }
 
+/** Tabs back after a restart: a session's tabs (a split with its ratio, a pane's folder and a window
+ * name) are remembered; the server "restarts" (its tabs closed, the remembered instance changed); the
+ * check offers them; the restore makes them again in the same session, and types `claude --resume <id>`
+ * into the pane a Claude Code conversation ran in. Then the same for a session that is gone. */
+async function restoreTest(c: CtxE, out: Out) {
+  const r: Out = {};
+  out.restore = r;
+  const LABEL = "rex4w-test-e-restore";
+  await c.newSession(c.server, LABEL);
+  let sid = c.current()?.session_id;
+  const blocks = () => (c.activeWindow()?.layers ?? []).flatMap((l) => leaves(l.layout).map((x) => x.block_id));
+  const C = claude as any;
+  const realPane = C.pane;
+  const CONV = "11111111-2222-4333-8444-555555555555";
+  const fmt = async (s: string, b: string) => JSON.stringify(await rex.call(c.server, "com.superlogical.terminal.format", { session_id: s, block_id: b, args: {} }).catch((e) => `${e}`));
+  try {
+    r.resumeDir = resumeDir("/home/u/.claude/projects/-home-u-projects-x/a.jsonl", ["/home/u/projects/x/.claude/worktrees/w"]) === "/home/u/projects/x" && resumeDir("C:/u/.claude/projects/C--Windows/a.jsonl", ["C:\\Windows\\System32"]) === "C:\\Windows";
+    const p1 = c.activeWindow()!.focused_block_id!;
+    await c.split!("horizontal", {});
+    await until(() => blocks().length === 2, 8000);
+    const p2 = blocks().find((b) => b !== p1)!;
+    const win = c.activeWindow()!.window_id;
+    await c.act("session.set_window_label", { window_id: win, label: "restore-me" });
+    await c.sleep(2000);
+    await write(c, p2, "Set-Location C:\\Windows; Write-Host -NoNewline \"$([char]27)]9;9;C:\\Windows$([char]7)\"\r");
+    await c.sleep(2000);
+    // The second pane "runs" a Claude Code conversation kept under C--Windows.
+    C.pane = (server: string, session: string, block: string) =>
+      session === sid && block === p2 ? { id: CONV, cwd: "C:\\Windows", file: "C:/Users/x/.claude/projects/C--Windows/" + CONV + ".jsonl" } : realPane.call(claude, server, session, block);
+    await restore.snapshot(c.server);
+    const snap = restore.read(c.server);
+    const mine = snap?.sessions.find((s) => s.id === sid);
+    const lay = mine?.windows[0]?.layout as any;
+    r.snapWindow = mine?.windows[0]?.label;
+    r.snapPanes = mine ? panesOf(mine.windows[0].layout) : null;
+    r.snapshot = !!mine && mine.windows.length === 1 && mine.windows[0].label === "restore-me" && !!lay?.split && lay.split.direction === "horizontal" && (r.snapPanes as any[])[1]?.cwd === "C:\\Windows" && (r.snapPanes as any[])[1]?.claude?.id === CONV && (r.snapPanes as any[])[1]?.claude?.dir === "C:\\Windows";
+    const ratio = lay?.split?.ratio;
+    // The "restart": the tabs are gone and the server is another instance.
+    // (As after a restart the session stays, with no tabs; here the app would end it with its last tab.)
+    setSetting("session.endWithLastTab", false);
+    await rex.call(c.server, "session.close_window", { session_id: sid, window_id: win });
+    const fake = (s: any) => localStorage.setItem(`rex4w.restore.${c.server}`, JSON.stringify({ ...s, instance: "before-restart" }));
+    fake(restore.read(c.server));
+    (restore as any).instances = {};
+    // While it waits, a snapshot doesn't write over it.
+    await restore.snapshot(c.server);
+    r.keptWhileUnchecked = restore.read(c.server)?.instance === "before-restart";
+    await restore.check(c.server, { auto: false });
+    const pend = restore.pending[c.server] ?? [];
+    r.offered = pend.some((s) => s.id === sid && s.exists && s.windows.length === 1);
+    restore.pending[c.server] = pend.filter((s) => s.id === sid);
+    (window as any).__rexRestoreDelay = 3000;
+    // A stand-in for claude, so no real Claude Code starts here.
+    (window as any).__rexResumeCmd = "Write-Output claude-resume";
+    const done = await restore.restore(c.server);
+    r.restoredInto = done[0] === sid;
+    const v = await rex.call<View>(c.server, "session.view", { session_id: sid });
+    const w2 = v.windows?.[0];
+    const t2 = w2?.layers.find((l) => l.kind === "tiled") ?? w2?.layers[0];
+    const nb = leaves(t2?.layout ?? null).map((x) => x.block_id);
+    r.layout = (v.windows ?? []).length === 1 && w2?.label === "restore-me" && t2?.layout?.split?.direction === "horizontal" && Math.abs((t2?.layout?.split?.ratio ?? 0) - (ratio ?? 0.5)) < 0.02 && nb.length === 2;
+    r.typed = await (async () => { for (let i = 0; i < 60; i++) { if (/claude-resume\s*11111111-2222-4333\s*-8444/.test((await fmt(sid!, nb[1])).replace(/\\n/g, ""))) return true; await c.sleep(250); } return false; })();
+    r.inFolder = await (async () => { for (let i = 0; i < 40; i++) { if (/C:\\\\Windows>/.test(await fmt(sid!, nb[1]))) return true; await c.sleep(250); } return false; })();
+    r.writeErrors = restore.errors;
+    r.screen2 = (await fmt(sid!, nb[1])).slice(-600);
+    r.firstPaneNoResume = !(await fmt(sid!, nb[0])).includes("claude-resume");
+    r.pendingCleared = !restore.pending[c.server]?.length;
+    // A session that is gone comes back under its name.
+    C.pane = realPane;
+    await restore.snapshot(c.server);
+    await rex.call(c.server, "session.destroy", { session_id: sid });
+    fake(restore.read(c.server));
+    (restore as any).instances = {};
+    await restore.check(c.server, { auto: false });
+    restore.pending[c.server] = (restore.pending[c.server] ?? []).filter((s) => s.label === LABEL);
+    r.goneOffered = restore.pending[c.server].length === 1 && !restore.pending[c.server][0].exists;
+    const done2 = await restore.restore(c.server);
+    const list = (await rex.call<{ sessions: { session_id: string; label: string }[] }>(c.server, "session.list")).sessions;
+    const back = list.find((s) => s.session_id === done2[0]);
+    r.recreated = !!back && back.label === LABEL && ((await rex.call<View>(c.server, "session.view", { session_id: back.session_id })).windows ?? []).length === 1;
+    sid = back?.session_id ?? sid;
+    // Same instance again: nothing offered.
+    await restore.check(c.server, { auto: false });
+    r.quietAfter = !restore.pending[c.server]?.length;
+    r.pass = r.resumeDir && r.snapshot && r.keptWhileUnchecked && r.offered && r.restoredInto && r.layout && r.typed && r.inFolder && r.firstPaneNoResume && r.pendingCleared && r.goneOffered && r.recreated && r.quietAfter;
+  } finally {
+    C.pane = realPane;
+    setSetting("session.endWithLastTab", true);
+    delete (window as any).__rexRestoreDelay;
+    delete (window as any).__rexResumeCmd;
+    localStorage.removeItem(`rex4w.restore.${c.server}`);
+    await destroy(c, sid);
+  }
+}
+
+// What happened on 2026-12-09: after a reboot the server kept a session, and in it the tabs an agent
+// had opened with `rex run` (the server started them again), but not the user's own tabs. The check
+// then saw "this session still has tabs" and offered nothing. Now the lost tabs are found one by one.
+async function restoreKept(c: CtxE, out: Out) {
+  const r: Record<string, unknown> = {};
+  out.restoreKept = r;
+  const LABEL = "rex4w-test-e-restore-kept";
+  await c.newSession(c.server, LABEL);
+  const sid = c.current()?.session_id;
+  const raw = (method: string, payload: unknown) => invoke<any>("rex_call", { server: c.server, method, payload });
+  const view = () => rex.call<View>(c.server, "session.view", { session_id: sid });
+  try {
+    const mineWin = c.activeWindow()!.window_id;
+    // An agent's tab: made by someone else (not through this app), its pane named when it was made.
+    await raw("session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, label: "vm-check" } }, focus: false });
+    await c.sleep(1500);
+    await restore.snapshot(c.server);
+    const before = restore.read(c.server)?.sessions.find((s) => s.id === sid);
+    r.noted = before?.windows.length === 2;
+    // The restart: the user's tab is gone, the agent's came back, the instance is another.
+    setSetting("session.endWithLastTab", false);
+    await rex.call(c.server, "session.close_window", { session_id: sid, window_id: mineWin });
+    localStorage.setItem(`rex4w.restore.${c.server}`, JSON.stringify({ ...restore.read(c.server), instance: "before-reboot" }));
+    (restore as any).instances = {};
+    r.unitMissing = missingWindows(before!.windows, (await view()).windows).length === 1;
+    await restore.check(c.server, { auto: false });
+    const pend = (restore.pending[c.server] ?? []).filter((s) => s.id === sid);
+    r.offered = pend.length === 1 && pend[0].windows.length === 1 && !panesOf(pend[0].windows[0].layout)[0].label;
+    restore.pending[c.server] = pend;
+    await restore.restore(c.server);
+    const v = await view();
+    const labels = (v.windows ?? []).map((w) => w.layers.flatMap((l) => l.blocks ?? []).map((b) => b.label).join());
+    r.labels = labels;
+    r.restoredFirst = labels.length === 2 && labels[1] === "vm-check" && labels[0] !== "vm-check";
+    // Asked again (a second click, a notice still up): nothing is made twice.
+    restore.pending[c.server] = pend;
+    await restore.restore(c.server);
+    r.noDuplicate = ((await view()).windows ?? []).length === 2;
+    r.history = restore.history(c.server).some((s) => s.instance === "before-reboot");
+    // The default now: restored at once with no question, and Undo takes it back.
+    await restore.snapshot(c.server);
+    const firstWin = (await view()).windows![0].window_id;
+    await rex.call(c.server, "session.close_window", { session_id: sid, window_id: firstWin });
+    localStorage.setItem(`rex4w.restore.${c.server}`, JSON.stringify({ ...restore.read(c.server), instance: "before-reboot-2" }));
+    (restore as any).instances = {};
+    r.defaultAuto = settings["session.restore"] === "auto";
+    await restore.check(c.server);
+    const afterAuto = (await view()).windows ?? [];
+    r.autoRestored = afterAuto.length === 2 && !restore.pending[c.server]?.length;
+    const toast = toasts.find((n: any) => n.key === `restore:${c.server}`);
+    r.toast = toast?.text;
+    r.undoOffered = toast?.action?.label === "Undo" && (toast?.timeout ?? 0) > 0;
+    await toast?.action?.run();
+    r.undone = ((await view()).windows ?? []).length === 1;
+    // What happened at 22:17 the same day: a restart was found, the restore waited (a notice
+    // nobody clicked), tabs were closed meanwhile with `rex`; the app was then restarted (a
+    // swap) without the server restarting. Nothing may come back.
+    await c.act("session.new_window", { layout: { block: { flavor: SHELL } }, focus: false });
+    await c.sleep(800);
+    (restore as any).instances = {};
+    await restore.snapshot(c.server);
+    const n0 = ((await view()).windows ?? []).length;
+    localStorage.setItem(`rex4w.restore.${c.server}`, JSON.stringify({ ...restore.read(c.server), instance: "before-reboot-3" }));
+    (restore as any).instances = {};
+    const gone = (await view()).windows!.find((w) => w.layers.flatMap((l) => l.blocks ?? []).every((b) => b.label !== "vm-check"))!;
+    await raw("session.close_window", { session_id: sid, window_id: gone.window_id });
+    await restore.check(c.server, { auto: false }); // offered, not acted on
+    r.waitingOffer = (restore.pending[c.server] ?? []).length > 0;
+    await restore.snapshot(c.server); // keeps mirroring the server meanwhile
+    r.snapshotLive = restore.read(c.server)?.instance !== "before-reboot-3";
+    // The app restarts; the server doesn't.
+    delete restore.pending[c.server];
+    (restore as any).instances = {};
+    const n1 = ((await view()).windows ?? []).length;
+    await restore.check(c.server);
+    await c.sleep(500);
+    r.appRestartRestoresNothing = ((await view()).windows ?? []).length === n1 && n1 === n0 - 1;
+    // A tab closed with `rex` (not through the app) between snapshots: out of the snapshot within a
+    // prune, and not back after a real server restart.
+    await c.act("session.new_window", { layout: { block: { flavor: SHELL } }, focus: false });
+    await c.sleep(800);
+    await restore.snapshot(c.server);
+    const k0 = restore.read(c.server)!.sessions.find((s) => s.id === sid)!.windows.length;
+    const extra = (await view()).windows!.slice(-1)[0];
+    await raw("session.close_window", { session_id: sid, window_id: extra.window_id });
+    await restore.prune(c.server);
+    r.pruned = restore.read(c.server)!.sessions.find((s) => s.id === sid)!.windows.length === k0 - 1;
+    localStorage.setItem(`rex4w.restore.${c.server}`, JSON.stringify({ ...restore.read(c.server), instance: "before-reboot-4" }));
+    (restore as any).instances = {};
+    await restore.check(c.server, { auto: false });
+    r.closedNotOffered = !(restore.pending[c.server] ?? []).length;
+    r.pass = r.noted && r.unitMissing && r.offered && r.restoredFirst && r.noDuplicate && r.history && r.defaultAuto && r.autoRestored && r.undoOffered && r.undone && r.waitingOffer && r.snapshotLive && r.appRestartRestoresNothing && r.pruned && r.closedNotOffered;
+  } finally {
+    setSetting("session.endWithLastTab", true);
+    delete restore.pending[c.server];
+    localStorage.removeItem(`rex4w.restore.${c.server}`);
+    localStorage.removeItem(`rex4w.restore.${c.server}.history`);
+    await destroy(c, sid);
+  }
+}
+
+// Tabs an agent opened: folded into a chip at the end of the tab strip, opened in place.
+async function agentTabs(c: CtxE, out: Out) {
+  const r: Record<string, unknown> = {};
+  out.agentTabs = r;
+  await c.newSession(c.server, "rex4w-test-e-agenttabs");
+  const sid = c.current()?.session_id;
+  const raw = (method: string, payload: unknown) => invoke<any>("rex_call", { server: c.server, method, payload });
+  const stripLabels = () => [...document.querySelectorAll("nav.tabs .tab .tab-label .sl")].map((e) => e.textContent?.trim());
+  const chip = () => document.querySelector<HTMLButtonElement>("[data-agent-chip]");
+  try {
+    const mine = c.activeWindow()!.window_id;
+    r.mineKnown = tabOrigin.known[`${c.server}|${mine}`] === "mine";
+    // Mine, made through the app, and named by hand: still mine.
+    await c.act("session.new_window", { layout: { block: { flavor: SHELL } }, focus: false });
+    const a = await raw("session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, label: "build-pr" } }, focus: false });
+    await raw("session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, label: "test-pr" } }, focus: false });
+    await until(() => (c.view()?.windows ?? []).length === 4, 8000);
+    await until(() => !!chip(), 4000);
+    r.chip = chip()?.querySelector("span")?.textContent;
+    r.stripBefore = stripLabels();
+    r.folded = r.chip === "2" && (r.stripBefore as string[]).length === 2 && !(r.stripBefore as string[]).some((l) => /build-pr|test-pr/.test(l ?? ""));
+    chip()!.click();
+    await tick();
+    await c.sleep(200);
+    const open = stripLabels();
+    r.stripOpen = open;
+    r.opensInPlace = open.length === 4 && /build-pr/.test(open[2] ?? "") && chip()?.getAttribute("aria-expanded") === "true";
+    chip()!.click();
+    await c.sleep(200);
+    r.closesAgain = stripLabels().length === 2;
+    // The active tab shows even folded.
+    await c.act("session.focus_window", { window_id: a.window_id });
+    await c.sleep(600);
+    r.activeShown = stripLabels().length === 3 && !!chip()?.classList.contains("holds");
+    // Said otherwise from the tab's menu: back among the user's tabs.
+    tabOrigin.mark(c.server, a.window_id, "mine");
+    await c.sleep(200);
+    r.unmarked = chip()?.querySelector("span")?.textContent === "1";
+    tabOrigin.mark(c.server, a.window_id, "agent");
+    // The setting off: no chip, every tab in the strip.
+    setSetting("tabs.groupAgent", false);
+    await c.sleep(200);
+    r.settingOff = !chip() && stripLabels().length === 4;
+    setSetting("tabs.groupAgent", true);
+    // A pane renamed here makes its tab the user's.
+    await c.act("session.focus_window", { window_id: mine });
+    r.pass = r.mineKnown && r.folded && r.opensInPlace && r.closesAgain && r.activeShown && r.unmarked && r.settingOff;
+  } finally {
+    setSetting("tabs.groupAgent", true);
+    await destroy(c, sid);
+  }
+}
+
 export async function autotestE(name: string, out: Out, c: CtxE) {
   await c.sleep(1000);
   const want = (n: string) => name === "e-all" || name === `e-${n}`;
@@ -386,6 +644,9 @@ export async function autotestE(name: string, out: Out, c: CtxE) {
   if (want("dash")) await dash(c, out).catch((e) => (out.dashError = `${e}`));
   if (want("clients")) await clientsTest(c, out).catch((e) => (out.clientsError = `${e}`));
   if (want("kinds")) await kinds(c, out).catch((e) => (out.kindsError = `${e}`));
+  if (want("restore")) await restoreTest(c, out).catch((e) => (out.restoreError = `${e}`));
+  if (want("restore")) await restoreKept(c, out).catch((e) => (out.restoreKeptError = `${e}`));
+  if (want("agenttabs")) await agentTabs(c, out).catch((e) => (out.agentTabsError = `${e}`));
   // Uses the real clipboard: only when asked for by name.
   if (name === "e-copy") await copyTest(c, out).catch((e) => (out.copyError = `${e}`));
   const parts = ["titles", "theme", "dash", "clients", "kinds", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);

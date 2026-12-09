@@ -186,6 +186,8 @@ except OSError:
         c.connect(p)
         c.close()
         print(p,flush=True)
+        # Another listener serves it: stay until the app goes, so it isn't started again and again.
+        sys.stdin.read()
         sys.exit(0)
     except OSError:
         os.unlink(p)
@@ -251,6 +253,85 @@ pub fn wsl_distro(opts: &serde_json::Map<String, serde_json::Value>) -> Option<S
     Some(String::new())
 }
 
+// The listener ends with the app (a restart, an update), while the distro's
+// terminals keep SSH_AUTH_SOCK pointing at its socket: they'd get "Connection
+// refused" until a new WSL terminal started it again. So the distros it ran in
+// are remembered, and on start and every 30 s the listener is started again in
+// each (at the same path; a stale socket file is replaced), so those terminals
+// work again without being restarted.
+
+fn distros_file() -> Option<std::path::PathBuf> {
+    // Self-tests: only a file of their own.
+    if autotest() {
+        return std::env::var_os("REX4W_AGENT_DISTROS_FILE").filter(|f| !f.is_empty()).map(std::path::PathBuf::from);
+    }
+    Some(std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Rex4Windows").join("agent-wsl-distros.txt"))
+}
+fn remembered_distros() -> Vec<String> {
+    distros_file().and_then(|f| std::fs::read_to_string(f).ok()).map(|s| s.lines().map(|l| l.trim().to_string()).filter(|l| l.is_empty() || !l.contains(['/', '\\'])).collect()).unwrap_or_default()
+}
+fn remember_distro(d: &str) {
+    let Some(f) = distros_file() else { return };
+    let mut all = remembered_distros();
+    if all.iter().any(|x| x == d) {
+        return;
+    }
+    all.push(d.to_string());
+    if let Some(dir) = f.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(f, all.join("\n"));
+}
+
+/// The WSL distros running now (`wsl.exe -l --running -q`, UTF-16).
+async fn running_distros() -> Vec<String> {
+    if crate::shutting_down() {
+        return vec![];
+    }
+    let mut c = tokio::process::Command::new("wsl.exe");
+    #[cfg(windows)]
+    c.creation_flags(0x0800_0000);
+    c.args(["-l", "--running", "-q"]).stdin(Stdio::null()).stderr(Stdio::null());
+    let Ok(Ok(out)) = tokio::time::timeout(std::time::Duration::from_secs(10), c.output()).await else { return vec![] };
+    let u16s: Vec<u16> = out.stdout.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+    String::from_utf16_lossy(&u16s).lines().map(|l| l.trim_matches(|c: char| c.is_whitespace() || c == '\u{feff}' || c == '\0').to_string()).filter(|l| !l.is_empty() && !l.contains(['/', '\\', ' '])).collect()
+}
+
+/// Keep the remembered distros' listeners running (see above).
+pub fn watch_wsl() {
+    if autotest() && distros_file().is_none() {
+        return;
+    }
+    let every = std::env::var("REX4W_AGENT_WATCH_SECS").ok().and_then(|s| s.parse::<u64>().ok()).filter(|_| autotest()).unwrap_or(30);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        // First run with this: the running distros that have our socket (left by an older version).
+        if !autotest() && distros_file().is_some_and(|f| !f.exists()) {
+            for d in running_distros().await {
+                let mut c = tokio::process::Command::new("wsl.exe");
+                #[cfg(windows)]
+                c.creation_flags(0x0800_0000);
+                c.args(["-d", &d, "--exec", "sh", "-c", "test -S \"$HOME/.rex4w/ssh-agent.sock\""]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+                if matches!(tokio::time::timeout(std::time::Duration::from_secs(15), c.status()).await, Ok(Ok(s)) if s.success()) {
+                    remember_distro(&d);
+                }
+            }
+        }
+        loop {
+            let mut ds = remembered_distros();
+            for d in bridges().lock().await.keys() {
+                if !ds.contains(d) {
+                    ds.push(d.clone());
+                }
+            }
+            for d in ds {
+                let _ = wsl_bridge(&d).await;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(every)).await;
+        }
+    });
+}
+
 /// The agent socket inside `distro`, starting its listener if needed.
 pub async fn wsl_bridge(distro: &str) -> Option<String> {
     let pipe = shared().local.lock().unwrap().clone()?;
@@ -264,6 +345,7 @@ pub async fn wsl_bridge(distro: &str) -> Option<String> {
     match start_bridge(distro, &pipe).await {
         Ok(b) => {
             wsl_errors().lock().unwrap().remove(distro);
+            remember_distro(distro);
             let p = b.path.clone();
             m.insert(distro.to_string(), b);
             Some(p)
@@ -276,6 +358,9 @@ pub async fn wsl_bridge(distro: &str) -> Option<String> {
 }
 
 async fn start_bridge(distro: &str, pipe: &str) -> Result<Bridge, String> {
+    if crate::shutting_down() {
+        return Err("Windows is shutting down".into());
+    }
     use tokio::io::AsyncBufReadExt;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // Self-tests use a socket of their own, so they never touch the app's.
@@ -417,6 +502,9 @@ fn reap(key: &str, f: &mut Forward) -> ForwardState {
 /// the previous forward stopped).
 #[tauri::command]
 pub async fn agent_forward(state: State<'_, AppState>, server: String, session: String) -> CmdResult<ForwardState> {
+    if crate::shutting_down() {
+        return Err("Windows is shutting down".into());
+    }
     let s = state.server(&server)?;
     let dest = match crate::discovery::parse_address(&s.address) {
         Ok(crate::discovery::Address::Ssh(d)) => d,

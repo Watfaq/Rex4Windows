@@ -10,10 +10,14 @@
 // - `block_event` `pwd_changed` `{pwd, owner}`: a directory a program reported
 //   (OSC 7/9/1337); used when the foreground process reported it, since
 //   PowerShell's cd doesn't move the process.
-// - `block_event` `title_changed` `{title, owner}`: shown as a tooltip.
+// - `block_event` `title_changed` `{title, owner}` and the `title` method: the title a
+//   program set (OSC 0/2). While the program that set it is in front and isn't a
+//   shell, it names the tab and pane (Claude Code's task summary, say), with spinner
+//   and status glyphs taken off so the name doesn't flicker.
 // - `server.version` `platform` (such as windows_amd64): `user_id` is 0 for
 //   every process on Windows, so only a non-Windows server can report root.
 import { rex, type ViewBlock, type Win } from "./rex";
+import { settings } from "./settings.svelte";
 
 export type Proc = {
   pid: number;
@@ -27,7 +31,33 @@ export type Proc = {
 };
 
 /** `pwd`: the directory a program reported (OSC 7/9/1337), with the pid that reported it. */
-type Info = { fg?: Proc | null; child?: Proc | null; home?: string; title?: string; pwd?: { path: string; pid?: number } };
+type Info = { fg?: Proc | null; child?: Proc | null; home?: string; title?: string; titlePid?: number; anc?: number[]; pwd?: { path: string; pid?: number } };
+
+const SHELLS = new Set(["bash", "zsh", "fish", "sh", "dash", "ksh", "tcsh", "csh", "nu", "elvish", "xonsh", "pwsh", "powershell", "cmd", "login", "wsl", "wslhost", "conhost", "openconsole"]);
+
+/** A program's title without leading or trailing spinner and status glyphs (✳ ✶ · ⠋ ● …). */
+export function cleanTitle(title: string | undefined): string {
+  if (!title) return "";
+  const glyph = "[\\p{So}\\p{Sm}\\p{Sk}\\u2800-\\u28FF\\u00B7\\u2022\\u2219\\u22C5*]";
+  return title
+    .replace(new RegExp(`^(?:${glyph}|\\s)+`, "u"), "")
+    .replace(new RegExp(`(?:\\s|${glyph})+$`, "u"), "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+const WSL = new Set(["wsl", "wslhost"]);
+/** What a shell in WSL sets as the title: `user@host: ~/dir`, `user@host:~`, a path, a shell's or distro's name. */
+export function shellTitle(t: string): boolean {
+  return /^[\w.-]+@[\w.-]+(:|\s|$)/.test(t) || /^(~|\/)\S*$/.test(t) || SHELLS.has(t.toLowerCase()) || /^(debian|ubuntu[\w.-]*|kali-linux|opensuse[\w.-]*|alpine|archlinux|fedora[\w.-]*)$/i.test(t);
+}
+
+/** A title worth naming a tab after: not empty, not a path to a program (what Windows consoles set). */
+function usefulTitle(t: string): boolean {
+  if (!t || t.length < 2) return false;
+  if (/^([A-Za-z]:\\|\\\\|\/)[^\s]*$/.test(t) || /\.(exe|com|bat|cmd)$/i.test(t)) return false;
+  return true;
+}
 
 /** A reported directory as a path: file:// URLs decoded, /C:/x as C:\x. */
 export function pwdPath(pwd: string): string {
@@ -79,9 +109,24 @@ export function isDefaultWindowLabel(w: Pick<Win, "window_id" | "label">): boole
 }
 
 /** The label a new block gets (its flavor's short name, such as shell). */
-export function isDefaultBlockLabel(b: Pick<ViewBlock, "label" | "flavor"> | undefined): boolean {
+export function isDefaultBlockLabel(b: (Pick<ViewBlock, "label" | "flavor"> & { block_id?: string }) | undefined): boolean {
   if (!b?.label) return true;
+  // An emptied label comes back as "Block " + the last 8 hex digits of the ID.
+  if (b.block_id && b.label === `Block ${b.block_id.slice(-8)}`) return true;
   return b.label === "shell" || b.label === (b.flavor ?? "").split(".").pop();
+}
+
+/**
+ * A tab's name, the same everywhere (tab strip, sidebar, palette): the user's name for it, else its
+ * focused pane's (the user's pane name, else the program's own title, else "program — folder").
+ */
+export function windowTitle(server: string, session: string, w: Win, fallback = "Tab"): string {
+  if (!isDefaultWindowLabel(w)) return w.label!;
+  const blocks = w.layers.flatMap((l) => l.blocks ?? []);
+  const b = blocks.find((x) => x.block_id === w.focused_block_id) ?? blocks[0];
+  if (!b) return fallback;
+  if (b.label && !isDefaultBlockLabel(b)) return b.label;
+  return procs.title(server, session, b.block_id) || b.label || fallback;
 }
 
 class ProcStore {
@@ -114,7 +159,7 @@ class ProcStore {
     if (this.info[key] || this.pending.has(key)) return;
     this.pending.add(key);
     rex
-      .call<{ foreground?: Proc | null; child?: Proc | null; home?: string }>(server, "com.superlogical.terminal.process", {
+      .call<{ foreground?: Proc | null; child?: Proc | null; home?: string; ancestors?: Proc[] | null }>(server, "com.superlogical.terminal.process", {
         session_id: session,
         block_id: block,
         args: {},
@@ -122,7 +167,7 @@ class ProcStore {
       .then(
         (r) => {
           const prev = this.info[key];
-          this.info[key] = { ...prev, fg: r.foreground ?? r.child ?? null, child: r.child ?? null, home: r.home };
+          this.info[key] = { ...prev, fg: r.foreground ?? r.child ?? null, child: r.child ?? null, home: r.home, anc: (r.ancestors ?? []).map((a) => a.pid) };
           return rex.call<{ pwd?: string; owner?: { pid: number } }>(server, "com.superlogical.terminal.pwd", {
             session_id: session,
             block_id: block,
@@ -134,6 +179,21 @@ class ProcStore {
       .then(
         (r) => {
           if (r?.pwd && this.info[key] && !this.info[key].pwd) this.info[key].pwd = { path: pwdPath(r.pwd), pid: r.owner?.pid };
+          return rex.call<{ title?: string; owner?: { pid: number } | null }>(server, "com.superlogical.terminal.title", {
+            session_id: session,
+            block_id: block,
+            args: {},
+          });
+        },
+        () => null,
+      )
+      .then(
+        (r) => {
+          const i = this.info[key];
+          if (r && i && i.title === undefined) {
+            i.title = r.title ?? "";
+            i.titlePid = r.owner?.pid;
+          }
         },
         () => {},
       )
@@ -144,10 +204,32 @@ class ProcStore {
     return this.info[k(server, session, block)];
   }
 
-  /** "program — cwd", or null if nothing is known yet. */
+  /** The title the program in front set, cleaned, if it should name the pane (setting titles.fromProgram). */
+  programTitle(server: string, session: string, block: string): string | null {
+    if (!settings["titles.fromProgram"]) return null;
+    const i = this.info[k(server, session, block)];
+    if (!i?.fg || !i.title) return null;
+    const fg = progName(i.fg).toLowerCase();
+    // A WSL pane: Windows sees only wsl.exe, not the Linux program in front (Claude Code), so
+    // its title counts unless it is what a shell sets (user@host: ~/dir, a path, a shell's name).
+    if (WSL.has(fg)) {
+      const t = cleanTitle(i.title);
+      return usefulTitle(t) && !shellTitle(t) ? t : null;
+    }
+    if (SHELLS.has(fg)) return null;
+    // Set by the program in front, or one it runs under (Claude Code running a
+    // tool), or before the server could tell who set it.
+    if (i.titlePid !== undefined && i.titlePid !== i.fg.pid && !i.anc?.includes(i.titlePid)) return null;
+    const t = cleanTitle(i.title);
+    return usefulTitle(t) ? t : null;
+  }
+
+  /** The program's own title, else "program — cwd", or null if nothing is known yet. */
   title(server: string, session: string, block: string): string | null {
     const i = this.info[k(server, session, block)];
     if (!i?.fg) return null;
+    const own = this.programTitle(server, session, block);
+    if (own) return own;
     const name = progName(i.fg);
     // A shell such as PowerShell moves without changing its process directory,
     // so a directory the foreground process reported itself wins.
@@ -200,13 +282,18 @@ class ProcStore {
     if (p.name === "process_changed") {
       if (!this.info[key]) {
         // home comes only from the method.
-        this.info[key] = { fg: data.foreground ?? null };
+        this.info[key] = { fg: data.foreground ?? null, anc: (data.ancestors ?? []).map((a: Proc) => a.pid) };
         this.ensureHome(server, session, p.block_id);
-      } else this.info[key].fg = data.foreground ?? null;
+      } else {
+        this.info[key].fg = data.foreground ?? null;
+        this.info[key].anc = (data.ancestors ?? []).map((a: Proc) => a.pid);
+      }
     } else if (p.name === "pwd_changed") {
       if (data.pwd) (this.info[key] ??= {}).pwd = { path: pwdPath(data.pwd), pid: data.owner?.pid };
     } else if (p.name === "title_changed") {
-      (this.info[key] ??= {}).title = data.title ?? "";
+      const i = (this.info[key] ??= {});
+      i.title = data.title ?? "";
+      i.titlePid = data.owner?.pid;
     }
   }
 

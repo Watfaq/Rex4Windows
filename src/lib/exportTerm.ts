@@ -51,6 +51,8 @@ export async function exportBlock(
   blockId: string,
   format: ExportFormat,
   path?: string,
+  /** The pane's colors and font, for the HTML page. */
+  look?: { background?: string; foreground?: string; font?: string },
 ): Promise<{ path: string; bytes: number } | null> {
   const f = EXPORT_FORMATS.find((x) => x.format === format)!;
   const content = await formatBlock(server, sessionId, blockId, format);
@@ -66,8 +68,28 @@ export async function exportBlock(
     path = chosen;
   }
   const out = format === "html" && !/^\s*<!doctype|<html/i.test(content)
-    ? `<!DOCTYPE html>\n<html><head><meta charset="utf-8"><title>Rex terminal export</title></head>\n<body style="background:#1e1e1e;color:#ddd">\n${content}\n</body></html>\n`
+    ? htmlPage(content, look)
     : content;
   await invoke("rex_write_text_file", { path, contents: out });
   return { path, bytes: new TextEncoder().encode(out).length };
+}
+
+const esc = (s: string) => s.replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]!);
+const cssColor = (c: string | undefined, d: string) => (c && /^#[0-9a-f]{3,8}$|^rgba?\([\d.,\s%]+\)$/i.test(c) ? c : d);
+
+/** A whole page around the server's HTML: the pane's colors, a monospace font, the time saved. */
+export function htmlPage(content: string, look?: { background?: string; foreground?: string; font?: string }) {
+  const bg = cssColor(look?.background, "#1e1e1e");
+  const fg = cssColor(look?.foreground, "#dddddd");
+  const font = (look?.font ?? "").replace(/[;{}<>]/g, "");
+  return `<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Rex terminal output ${esc(new Date().toLocaleString())}</title>
+<style>
+body{margin:0;padding:16px 20px;background:${bg};color:${fg};font:13px/1.35 ${font ? font + ", " : ""}"Cascadia Mono",Consolas,monospace}
+pre,div{font:inherit;white-space:pre-wrap;word-break:break-all}
+</style></head>
+<body>
+${content}
+</body></html>
+`;
 }

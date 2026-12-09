@@ -27,12 +27,36 @@ export type Settings = {
   "terminal.serverColors": boolean;
   /** Closing a session's last tab ends the session (Rex keeps empty sessions otherwise). */
   "session.endWithLastTab": boolean;
+  /** After a restart lost a server's tabs, restore them without asking (off: a notice offers it). */
+  /** After a restart: bring lost tabs back at once (auto), offer it (ask), or nothing (off). */
+  "session.restore": "auto" | "ask" | "off";
   /** Copy the selection as soon as it's made (Windows Terminal: copyOnSelect). */
   "terminal.copyOnSelect": boolean;
   /** Right-click pastes (or copies a selection) instead of opening the menu. */
-  "terminal.rightClickPaste": boolean;
+  /** Right-click copies a selection or pastes at once (Shift+right-click: the menu). Off: right-click opens the menu, Paste first. */
+  "terminal.rightClickPastes": boolean;
   /** Ask before pasting text with several lines. */
   "terminal.warnMultilinePaste": boolean;
+  /** Tabs and panes not renamed by hand take the title the program in front set (Claude Code's task summary). */
+  "titles.fromProgram": boolean;
+  /** Sessions with the name the server gave them show their first agent's title instead (display only). */
+  "titles.sessionFromAgent": boolean;
+  /** Holding Ctrl, Alt or Ctrl+Shift shows the keys that go with them, after hints.delay ms. */
+  "hints.show": boolean;
+  /** Buttons for keys (Send, Esc, arrows, 1/2/3, Ctrl+C) under the panes. */
+  "keybar.show": boolean;
+  "hints.delay": number;
+  /** Widths dragged by hand: the left sidebar and the panel on the right (files, changes, ports). */
+  "layout.sidebarWidth": number;
+  "layout.panelWidth": number;
+  /** The right panel as it was left: its tab, or "" if closed (open on files at first). */
+  "layout.panel": "" | "files" | "drawer" | "ports" | "prs" | "changes";
+  /** PRs hidden from a tab's PRs list, by tab (server|session|window). */
+  "prs.hidden": Record<string, string[]>;
+  /** "+" on a project makes the new session in a git worktree of its own. */
+  "projects.worktree": boolean;
+  /** Done once: the right panel moved to PRs when PRs became its first page. */
+  "layout.panelPrsFirst": boolean;
   /** Toast when a program starts waiting for input. */
   "notifications.waiting": boolean;
   /** Toast when a program exits with an error / a connection fails. */
@@ -46,10 +70,34 @@ export type Settings = {
   "state.lastSession": { server: string; session_id: string } | null;
   /** Sidebar: projects or one group per server; "" picks projects once there is one. */
   "sidebar.view": "" | "projects" | "servers";
+  /** Projects in the order set by hand (drag), or most recently opened first. */
+  "projects.sort": "manual" | "recent";
+  /** Project and session rows opened in the sidebar ("project:<id>", "session:<server>|<id>"). */
+  "projects.expanded": string[];
   /** Folders "Open project…" looks for git repositories in (empty: ~/code, ~/src, ~/projects, ~/source/repos). */
   "projects.roots": string[];
   /** The app-wide key for "Open project…" (shortcuts.ts form). Ctrl+Shift+O, so terminal programs keep Ctrl+O. */
   "projects.openKey": string;
+  /** App-wide keys (shortcuts.ts form) for the agent inbox, searching every terminal and jumping by name. */
+  "keys.inbox": string;
+  "keys.searchAll": string;
+  "keys.jump": string;
+  /** Next and previous tab, in the order they are shown (wrapping around). */
+  "keys.nextTab": string;
+  "keys.prevTab": string;
+  /** Tab keys, Windows Terminal style (Ctrl+Shift, so plain Ctrl+T/W still reach the terminal).
+   * New tab isn't Ctrl+Shift+T: that reopens what was closed. */
+  "keys.newTab": string;
+  "keys.closeTab": string;
+  "keys.duplicateTab": string;
+  "keys.renameTab": string;
+  "keys.moveTabLeft": string;
+  "keys.moveTabRight": string;
+  /** Park the focused pane in the drawer (a one-pane tab: the tab). */
+  "keys.park": string;
+  /** Ctrl+Tab: "order" steps through the tabs as shown; "recent" opens the recent-places switcher. */
+  "tabs.ctrlTab": "order" | "recent";
+  "tabs.groupAgent": boolean;
 };
 
 export const DEFAULT_TERMINAL_FONT = '"Cascadia Mono", "Cascadia Code"';
@@ -72,9 +120,21 @@ export const defaults: Settings = {
   "terminal.cursorBlink": true,
   "terminal.serverColors": false,
   "session.endWithLastTab": true,
+  "session.restore": "auto",
   "terminal.copyOnSelect": false,
-  "terminal.rightClickPaste": false,
+  "terminal.rightClickPastes": false,
   "terminal.warnMultilinePaste": false,
+  "titles.fromProgram": true,
+  "titles.sessionFromAgent": false,
+  "hints.show": true,
+  "keybar.show": false,
+  "hints.delay": 600,
+  "layout.sidebarWidth": 240,
+  "layout.panelWidth": 280,
+  "layout.panel": "prs",
+  "prs.hidden": {},
+  "projects.worktree": true,
+  "layout.panelPrsFirst": false,
   "notifications.waiting": true,
   "notifications.failed": true,
   "startup.restoreSession": true,
@@ -82,8 +142,24 @@ export const defaults: Settings = {
   "agent.forwardOff": [],
   "state.lastSession": null,
   "sidebar.view": "",
+  "projects.sort": "manual",
+  "projects.expanded": [],
   "projects.roots": [],
   "projects.openKey": "Ctrl+Shift+O",
+  "keys.inbox": "Ctrl+Shift+A",
+  "keys.searchAll": "Ctrl+Shift+G",
+  "keys.jump": "Ctrl+Shift+J",
+  "keys.nextTab": "Ctrl+Tab",
+  "keys.prevTab": "Ctrl+Shift+Tab",
+  "keys.newTab": "Ctrl+Shift+N",
+  "keys.closeTab": "Ctrl+Shift+W",
+  "keys.duplicateTab": "Ctrl+Shift+D",
+  "keys.renameTab": "Ctrl+Shift+R",
+  "keys.moveTabLeft": "Ctrl+Shift+PageUp",
+  "keys.moveTabRight": "Ctrl+Shift+PageDown",
+  "keys.park": "Ctrl+Shift+K",
+  "tabs.ctrlTab": "order",
+  "tabs.groupAgent": true,
 };
 
 export const settings: Settings = $state({ ...defaults });

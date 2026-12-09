@@ -10,9 +10,11 @@
   import { procs } from "./procinfo.svelte";
   import Icon from "./ui/Icon.svelte";
   import ClaudeWindows from "./usage/ClaudeWindows.svelte";
+  import AgentInbox from "./AgentInbox.svelte";
   import KindIcon from "./ui/KindIcon.svelte";
   import { blockKind } from "./progKinds.svelte";
   import { claude, type USession } from "./usage/claude.svelte";
+  import { groupUsage, type UGroup, type URow } from "./usage/group";
   import { resources } from "./usage/resources.svelte";
   import { paneIndex } from "./usage/panes.svelte";
   import { clock, countdown, fmtBytes, fmtCost, fmtPct, fmtTokens, tokensOf } from "./usage/format";
@@ -23,11 +25,11 @@
     sessionLabel: (server: string, session: string) => string;
     blockLabel: (server: string, session: string, block: string) => string;
     onjump: (server: string, session: string, block: string) => void;
+    /** The tab: "attention" (Needs you) has each one's output and replies. */
+    filter?: Filter;
   };
-  let { open = $bindable(), serverLabel, sessionLabel, blockLabel, onjump }: Props = $props();
-
   type Filter = "all" | "attention" | "active" | "usage";
-  let filter = $state<Filter>("all");
+  let { open = $bindable(), serverLabel, sessionLabel, blockLabel, onjump, filter = $bindable("all") }: Props = $props();
   let now = $state(Date.now());
 
   $effect(() => {
@@ -63,8 +65,25 @@
       }
       for (const s of claude.hosts[id].sum?.sessions ?? []) out.push({ server: id, s, pane: byId.get(s.id) ?? null });
     }
-    return out.sort((a, b) => Number(!!b.pane) - Number(!!a.pane) || b.s.last - a.s.last).slice(0, 60);
+    return out;
   });
+  const usageGroups = $derived(groupUsage(usageRows));
+
+  // What is unfolded: a project group is open unless closed; its Others row and the top-level Others start folded.
+  const OPEN_KEY = "rex4w.usageOpen";
+  let unfold = $state<Record<string, boolean>>((() => {
+    try {
+      return JSON.parse(localStorage.getItem(OPEN_KEY) ?? "{}");
+    } catch {
+      return {};
+    }
+  })());
+  const isOpen = (k: string, dflt: boolean) => unfold[k] ?? dflt;
+  function toggle(k: string, dflt: boolean) {
+    unfold[k] = !isOpen(k, dflt);
+    localStorage.setItem(OPEN_KEY, JSON.stringify(unfold));
+  }
+  const pct = (x: number) => (x >= 0.995 ? "100%" : x < 0.001 ? "<0.1%" : x < 0.1 ? `${(x * 100).toFixed(1)}%` : `${Math.round(x * 100)}%`);
 
   const project = (cwd: string) => cwd.split(/[\\/]/).filter(Boolean).slice(-2).join("/") || cwd;
 
@@ -118,6 +137,69 @@
     onjump(r.server, r.session, r.block);
   }
 </script>
+
+{#snippet urow(u: URow)}
+            <tr
+              class="row"
+              class:nopane={!u.pane}
+              data-usage-session={u.s.id}
+              data-pane={u.pane?.block ?? ""}
+              tabindex={u.pane ? 0 : -1}
+              title={u.pane ? `Go to ${sessionLabel(u.server, u.pane.session)} › ${blockLabel(u.server, u.pane.session, u.pane.block)}` : `${u.s.cwd}\nNot running in a pane`}
+              onclick={() => u.pane && go({ server: u.server, ...u.pane })}
+              onkeydown={(e) => u.pane && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go({ server: u.server, ...u.pane }))}
+            >
+              <td class="prog">
+                {#if u.pane}<span class="pk"><KindIcon kind={blockKind(u.server, u.pane.session, u.pane.block)} size={14} />{blockLabel(u.server, u.pane.session, u.pane.block)}</span><span class="pane">{sessionLabel(u.server, u.pane.session)}</span>{:else}<span class="dim">—</span>{/if}
+              </td>
+              <td title={u.s.cwd}>{project(u.s.cwd)}{#if usageHosts.length > 1}<span class="sub">{serverLabel(u.server)}</span>{/if}</td>
+              <td class="dim">{u.s.model.replace(/^claude-/, "")}</td>
+              <td class="r num">{fmtTokens(u.s.totals.input)}</td>
+              <td class="r num">{fmtTokens(u.s.totals.output)}</td>
+              <td class="r num">{fmtTokens(u.s.totals.cache_read)}</td>
+              <td class="r num">{fmtTokens(u.s.totals.cache_write)}</td>
+              <td class="r num">{fmtCost(u.s.today.cost)}</td>
+              <td class="r num strong" data-cost={u.s.totals.cost.toFixed(4)}>{fmtCost(u.s.totals.cost)}</td>
+              <td class="r dim">{clock(u.s.last, claude.now)}</td>
+            </tr>
+{/snippet}
+
+{#snippet group(g: UGroup, parent: string)}
+  {@const k = parent + g.key}
+  {@const opn = isOpen(k, !g.groups && !parent)}
+  <tr class="ghead" class:nested={!!parent} data-usage-group={g.groups ? "others" : g.label} data-open={opn} tabindex="0" onclick={() => toggle(k, !g.groups && !parent)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggle(k, !g.groups && !parent))}>
+    <td colspan="2" title={g.dir}>
+      <span class="chev" class:open={opn}><Icon name="chevron-right" size={12} /></span><b>{g.label}</b>
+      {#if g.groups}<span class="sub">{g.groups.length} projects, each under 1%</span>{:else}<span class="sub">{g.shown.length + g.folded.length} {g.shown.length + g.folded.length === 1 ? "session" : "sessions"}{#if usageHosts.length > 1} · {serverLabel(g.server)}{/if}</span>{/if}
+    </td>
+    <td class="dim r">{pct(g.share)}</td>
+    <td class="r num">{fmtTokens(g.total.input)}</td>
+    <td class="r num">{fmtTokens(g.total.output)}</td>
+    <td class="r num">{fmtTokens(g.total.cache_read)}</td>
+    <td class="r num">{fmtTokens(g.total.cache_write)}</td>
+    <td></td>
+    <td class="r num strong" data-group-cost={g.total.cost.toFixed(4)}>{fmtCost(g.total.cost)}</td>
+    <td></td>
+  </tr>
+  {#if opn}
+    {#if g.groups}
+      {#each g.groups as c (c.key)}{@render group(c, "others/")}{/each}
+    {:else}
+      {#each g.shown as u (`${u.server}|${u.s.id}`)}{@render urow(u)}{/each}
+      {#if g.folded.length}
+        {@const fk = k + "/others"}
+        {#if isOpen(fk, false)}
+          {#each g.folded as u (`${u.server}|${u.s.id}`)}{@render urow(u)}{/each}
+        {/if}
+        <tr class="gmore" data-usage-more={g.folded.length} data-open={isOpen(fk, false)} tabindex="0" onclick={() => toggle(fk, false)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggle(fk, false))}>
+          <td colspan="8">{isOpen(fk, false) ? "Fold" : "Others"} ({g.folded.length} sessions, {pct(g.foldedTotal.cost / (g.total.cost || 1e-12))})</td>
+          <td class="r num">{fmtCost(g.foldedTotal.cost)}</td>
+          <td></td>
+        </tr>
+      {/if}
+    {/if}
+  {/if}
+{/snippet}
 
 <Dialog bind:open title="Agents" width={920}>
   <div class="bar">
@@ -190,30 +272,8 @@
           <tr><th>Pane</th><th>Project</th><th>Model</th><th class="r">Input</th><th class="r">Output</th><th class="r">Cache rd</th><th class="r">Cache wr</th><th class="r">Today</th><th class="r">Session</th><th class="r">Last</th></tr>
         </thead>
         <tbody>
-          {#each usageRows as u (`${u.server}|${u.s.id}`)}
-            <tr
-              class="row"
-              class:nopane={!u.pane}
-              data-usage-session={u.s.id}
-              data-pane={u.pane?.block ?? ""}
-              tabindex={u.pane ? 0 : -1}
-              title={u.pane ? `Go to ${sessionLabel(u.server, u.pane.session)} › ${blockLabel(u.server, u.pane.session, u.pane.block)}` : `${u.s.cwd}\nNot running in a pane`}
-              onclick={() => u.pane && go({ server: u.server, ...u.pane })}
-              onkeydown={(e) => u.pane && (e.key === "Enter" || e.key === " ") && (e.preventDefault(), go({ server: u.server, ...u.pane }))}
-            >
-              <td class="prog">
-                {#if u.pane}<span class="pk"><KindIcon kind={blockKind(u.server, u.pane.session, u.pane.block)} size={14} />{blockLabel(u.server, u.pane.session, u.pane.block)}</span><span class="pane">{sessionLabel(u.server, u.pane.session)}</span>{:else}<span class="dim">—</span>{/if}
-              </td>
-              <td title={u.s.cwd}>{project(u.s.cwd)}{#if usageHosts.length > 1}<span class="sub">{serverLabel(u.server)}</span>{/if}</td>
-              <td class="dim">{u.s.model.replace(/^claude-/, "")}</td>
-              <td class="r num">{fmtTokens(u.s.totals.input)}</td>
-              <td class="r num">{fmtTokens(u.s.totals.output)}</td>
-              <td class="r num">{fmtTokens(u.s.totals.cache_read)}</td>
-              <td class="r num">{fmtTokens(u.s.totals.cache_write)}</td>
-              <td class="r num">{fmtCost(u.s.today.cost)}</td>
-              <td class="r num strong" data-cost={u.s.totals.cost.toFixed(4)}>{fmtCost(u.s.totals.cost)}</td>
-              <td class="r dim">{clock(u.s.last, claude.now)}</td>
-            </tr>
+          {#each usageGroups as g (g.key)}
+            {@render group(g, "")}
           {/each}
         </tbody>
       </table>
@@ -226,6 +286,8 @@
     {:else}
       <EmptyState icon="spark" title="No Claude Code usage found" text="Usage is read from Claude Code's transcripts on this PC and on ssh and WSL servers." />
     {/if}
+  {:else if filter === "attention"}
+    <AgentInbox {open} {serverLabel} {sessionLabel} {blockLabel} onjump={(server, session, block) => go({ server, session, block })} />
   {:else if rows.length}
     <table class="agents">
       <thead>
@@ -511,5 +573,36 @@
     color: var(--text-3);
     font-size: var(--fs-caption);
     line-height: 16px;
+  }
+  tr.ghead {
+    cursor: pointer;
+    background: var(--fill-subtle-hover);
+  }
+  tr.ghead td {
+    color: var(--text-1);
+  }
+  tr.ghead.nested td:first-child {
+    padding-left: var(--sp-8);
+  }
+  tr.ghead .sub {
+    margin-left: var(--sp-3);
+  }
+  tr.ghead .chev {
+    display: inline-flex;
+    margin-right: var(--sp-2);
+    transition: transform var(--dur-fast);
+  }
+  tr.ghead .chev.open {
+    transform: rotate(90deg);
+  }
+  tr.gmore {
+    cursor: pointer;
+    color: var(--text-3);
+  }
+  tr.gmore td:first-child {
+    padding-left: var(--sp-8);
+  }
+  tr.gmore:hover {
+    color: var(--text-1);
   }
 </style>

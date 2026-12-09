@@ -19,6 +19,12 @@
   import Icon from "$lib/ui/Icon.svelte";
   import IconButton from "$lib/ui/IconButton.svelte";
   import EmptyState from "$lib/ui/EmptyState.svelte";
+  import DiffView, { diffPrefs } from "./DiffView.svelte";
+  import FileView from "./FileView.svelte";
+  import { gitStatus, mark, markTitle, isDirEntry, type GitEntry, type GitStatus } from "./git";
+  import { filesNav } from "./filesNav.svelte";
+  import { relPath, linuxToLocal } from "$lib/projects/paths";
+  import { wslDistroOf } from "$lib/progKinds.svelte";
 
   type Entry = { name: string; file?: boolean; symlink?: boolean };
   let { server, session, block }: { server: ServerInfo; session: string; block: string | null } = $props();
@@ -39,6 +45,76 @@
   let root = $state<HTMLElement>();
   /** Last listing request, so a slow one can't overwrite a newer one. */
   let seq = 0;
+
+  // ---------------------------------------------------------------- git
+  /** The repository the folder shown is in (null: not looked yet, or no git there). */
+  let git = $state<GitStatus | null>(null);
+  let gitError = $state("");
+  let gitSeq = 0;
+  /** Show only what changed in the repository, instead of the folder. */
+  let changesOnly = $state(false);
+  let diffOpen = $state(false);
+  let diffIndex = $state(0);
+  let diffView = $state<ReturnType<typeof DiffView>>();
+  const repo = $derived(git && git.repo ? git : null);
+  /** Changed files (an untracked folder is listed, but has no diff). */
+  const changed = $derived(repo ? repo.entries.filter((e) => !isDirEntry(e)) : []);
+  /** The folder shown, relative to the repository root ("" at the root, null outside it). */
+  const relDir = $derived(repo && path ? relPath(path, repo.root) : null);
+  const relOf = (name: string) => (relDir ? `${relDir}/${name}` : name);
+  function fileStatus(name: string): GitEntry | undefined {
+    if (relDir === null || !repo) return undefined;
+    const rel = relOf(name);
+    return repo.entries.find((e) => e.path === rel || e.path === `${rel}/`);
+  }
+  function dirChanges(name: string): number {
+    if (relDir === null || !repo) return 0;
+    const pre = `${relOf(name)}/`;
+    return repo.entries.filter((e) => e.path.startsWith(pre)).length;
+  }
+
+  export async function refreshGit(p = path) {
+    const my = ++gitSeq;
+    if (!p || server.kind === "remote") {
+      git = null;
+      return null;
+    }
+    try {
+      const r = await gitStatus(server.id, p);
+      if (my !== gitSeq) return null;
+      git = r;
+      gitError = "";
+      if (!r.repo) changesOnly = false;
+      return r;
+    } catch (e) {
+      if (my === gitSeq) ((git = null), (gitError = `${e}`));
+      return null;
+    }
+  }
+
+  // ---------------------------------------------------------------- preview / edit
+  let viewOpen = $state(false);
+  let viewPath = $state("");
+  let viewEditing = $state(false);
+  let fileView = $state<ReturnType<typeof FileView>>();
+  /** The file shown, relative to the repository root (for its Diff button). */
+  const viewRel = $derived(repo && viewPath ? relPath(viewPath, repo.root) : null);
+  const viewChanged = $derived(viewRel !== null && changed.some((e) => e.path === viewRel));
+  export function openFile(full: string, edit = false) {
+    viewPath = full;
+    viewEditing = edit;
+    viewOpen = true;
+  }
+  /** A path of the repository (forward slashes) as a full path of the server. */
+  const inRepo = (rel: string) => join(repo!.root, rel.replace(/\//g, sep()));
+
+  export function openDiff(rel: string) {
+    const i = changed.findIndex((e) => e.path === rel);
+    if (i < 0) return false;
+    diffIndex = i;
+    diffOpen = true;
+    return true;
+  }
 
   const canCopy = $derived(server.kind !== "wsl");
   const sorted = $derived(
@@ -87,6 +163,8 @@
       truncated = !!r.truncated;
       entries = r.status === "ok" ? (r.entries ?? []) : [];
       if (r.status && r.status !== "ok") error = { missing: "Not found", not_dir: "Not a folder", denied: "Access denied" }[r.status as string] ?? r.status;
+      // Keep the repository's status while inside it; look again on every listing (cheap, read-only).
+      if (r.status === "ok") refreshGit(path);
     } catch (e) {
       if (my === seq) error = `${e}`;
     } finally {
@@ -99,7 +177,27 @@
   export async function startAt() {
     if (!block) return;
     const pwd = await call("com.superlogical.terminal.pwd", {}).catch(() => null);
-    return list(pwdToPath(pwd?.pwd) ?? "");
+    let p = pwdToPath(pwd?.pwd) ?? "";
+    // A WSL shell on This PC reports a Linux folder: browse it as This PC sees it.
+    if (server.kind === "local" && p.startsWith("/")) p = linuxToLocal(p, wslDistroOf(block)) ?? p;
+    return list(p);
+  }
+
+  /** Go where the page asked (a project's folder, maybe its changes), if it asked for this server. */
+  let lastNav: { n: NonNullable<typeof filesNav.pending>; at: number } | null = null;
+  async function takeNav() {
+    let n = filesNav.pending;
+    // The pane can change right after the request was taken (the project's session coming up): take it again there.
+    if (!n && lastNav && Date.now() - lastNav.at < 4000) n = lastNav.n;
+    if (!n || n.server !== server.id || !block) return false;
+    filesNav.pending = null;
+    lastNav = { n, at: Date.now() };
+    await list(n.path);
+    if (n.changes) {
+      const r = await refreshGit(path);
+      changesOnly = !!r?.repo;
+    }
+    return true;
   }
 
   // Follow the focused pane.
@@ -111,11 +209,19 @@
     rex.call(server.id, "server.version").then((v) => (windows = String(v?.platform ?? "").startsWith("windows")), () => {});
     entries = [];
     path = "";
-    if (block) startAt();
+    git = null;
+    changesOnly = false;
+    if (block) takeNav().then((done) => void (done || startAt()));
+  });
+  // A request while already showing this server's pane.
+  $effect(() => {
+    void filesNav.seq;
+    if (filesNav.pending && block) takeNav();
   });
 
   function open(e: Entry) {
     if (!e.file) list(join(path, e.name));
+    else openFile(join(path, e.name));
   }
 
   function go(ev: Event) {
@@ -209,7 +315,28 @@
       upload,
       pasteInto,
       join,
-      state: () => ({ path, home, status: dirStatus, error, windows, names: sorted.map((e) => (e.file ? "" : "/") + e.name) }),
+      refreshGit,
+      openDiff,
+      closeDiff: () => (diffOpen = false),
+      diff: () => diffView?.snapshot() ?? null,
+      openFile,
+      view: () => fileView ?? null,
+      viewOpen: () => viewOpen,
+      setDiffMode: (m: "inline" | "split") => (diffPrefs.mode = m),
+      setChangesOnly: (v: boolean) => (changesOnly = v),
+      state: () => ({
+        path,
+        home,
+        status: dirStatus,
+        error,
+        windows,
+        names: sorted.map((e) => (e.file ? "" : "/") + e.name),
+        git: repo ? { root: repo.root, branch: repo.branch, relDir, entries: repo.entries.map((g) => ({ path: g.path, xy: g.xy, mark: mark(g) })) } : null,
+        gitError,
+        changesOnly,
+        diffOpen,
+        marks: Object.fromEntries(sorted.map((e) => [e.name, e.file ? (fileStatus(e.name) ? mark(fileStatus(e.name)!) : "") : dirChanges(e.name) || ""])),
+      }),
     };
     const dpr = () => window.devicePixelRatio || 1;
     const un = getCurrentWebview().onDragDropEvent((ev) => {
@@ -235,6 +362,15 @@
     <IconButton icon="terminal" size="sm" label="Go to the pane's directory" disabled={!block} onclick={startAt} />
     <IconButton icon="refresh" size="sm" label="Refresh" disabled={!path} onclick={() => list(path)} />
     <span class="grow"></span>
+    {#if repo}
+      <IconButton
+        icon="diff"
+        size="sm"
+        label={changesOnly ? "Show the folder" : `Show only changes (${changed.length})`}
+        active={changesOnly}
+        onclick={() => (changesOnly = !changesOnly)}
+      />
+    {/if}
     <IconButton icon="search" size="sm" label={showHidden ? "Hide dot files" : "Show dot files"} active={showHidden} onclick={() => (showHidden = !showHidden)} />
   </div>
   <form onsubmit={go}>
@@ -245,8 +381,40 @@
   {:else if error}
     <div class="msg err">{error}</div>
   {/if}
+  {#if changesOnly && repo}
+    <div class="repo" title={repo.root}>
+      <Icon name="diff" size={12} />
+      <span class="name">{repo.branch ?? "detached"} · {repo.entries.length} change{repo.entries.length === 1 ? "" : "s"}{repo.truncated ? "+" : ""}</span>
+    </div>
+    <ul class="list" aria-busy={loading}>
+      {#each repo.entries as g (g.path)}
+        {@const m = mark(g)}
+        {@const dir = isDirEntry(g)}
+        <li>
+          <div
+            class="row chg"
+            class:file={!dir}
+            title={`${g.path}${g.orig ? ` (from ${g.orig})` : ""} · ${markTitle[m]}${dir ? "" : " · click to see the diff"}`}
+            onclick={() => (dir ? list(join(repo.root, g.path.replace(/\/$/, "").replace(/\//g, sep()))) : openDiff(g.path))}
+            onkeydown={(k) => k.key === "Enter" && (dir ? null : openDiff(g.path))}
+            role="button"
+            tabindex="0"
+          >
+            <span class="mk mk-{m === '?' ? 'q' : m}">{m}</span>
+            <span class="name"
+              >{g.path.replace(/\/$/, "").split("/").pop()}<span class="dirpart">{g.path.includes("/") ? " " + g.path.replace(/\/$/, "").split("/").slice(0, -1).join("/") : ""}</span></span
+            >
+          </div>
+        </li>
+      {:else}
+        <li class="msg">No changes</li>
+      {/each}
+    </ul>
+  {:else}
   <ul class="list" aria-busy={loading}>
     {#each sorted as e (e.name)}
+      {@const st = e.file ? fileStatus(e.name) : undefined}
+      {@const dc = e.file ? 0 : dirChanges(e.name)}
       <li>
         <!-- svelte-ignore a11y_no_static_element_interactions -->
         <div
@@ -261,6 +429,18 @@
         >
           <Icon name={e.file ? "file" : "folder"} size={14} />
           <span class="name">{e.name}{e.symlink ? " ↗" : ""}</span>
+          {#if st}
+            {@const m = mark(st)}
+            <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_static_element_interactions -->
+            <span
+              class="mk mk-{m === '?' ? 'q' : m}"
+              title="{markTitle[m]} · click to see the diff"
+              onpointerdown={(p) => p.stopPropagation()}
+              onclick={(c) => (c.stopPropagation(), openDiff(relOf(e.name)))}>{m}</span
+            >
+          {:else if dc}
+            <span class="mk dc" title="{dc} changed inside">{dc}</span>
+          {/if}
           {#if canCopy}
             <IconButton
               class="dl"
@@ -280,11 +460,34 @@
       {#if path && !loading && !error}<li class="msg">Empty folder</li>{/if}
     {/each}
   </ul>
+  {/if}
   {#if truncated}<div class="msg">Some entries aren't shown (too many). Type a longer path to narrow it.</div>{/if}
   <div class="foot">
     {#if busy}{busy}{:else if !canCopy}Downloads and uploads need the rex CLI, which can't reach WSL servers.{:else}Drop files here to upload them to this folder.{/if}
   </div>
 </div>
+{#if repo && diffOpen}
+  <DiffView
+    bind:this={diffView}
+    bind:open={diffOpen}
+    bind:index={diffIndex}
+    server={server.id}
+    root={repo.root}
+    entries={changed}
+    onedit={(rel) => ((diffOpen = false), openFile(inRepo(rel), true))}
+  />
+{/if}
+{#if viewOpen}
+  <FileView
+    bind:this={fileView}
+    bind:open={viewOpen}
+    bind:editing={viewEditing}
+    server={server.id}
+    path={viewPath}
+    ondiff={viewChanged ? () => ((viewOpen = false), openDiff(viewRel!)) : undefined}
+    onsaved={() => refreshGit(path)}
+  />
+{/if}
 {#if dragging}
   <div class="ghost" style="left:{dragging.x + 12}px;top:{dragging.y + 8}px"><Icon name="file" size={14} />{dragging.name}</div>
 {/if}
@@ -378,6 +581,40 @@
   }
   .row:hover :global(.dl) {
     opacity: 1;
+  }
+  .mk {
+    font-family: var(--font-mono);
+    font-size: 11px;
+    font-weight: 600;
+    min-width: 12px;
+    text-align: center;
+  }
+  .mk-M { color: #d29922; }
+  .mk-A, .mk-q { color: #2ea043; }
+  .mk-D, .mk-U { color: #d1242f; }
+  .mk-R { color: #8250df; }
+  .mk.dc {
+    color: #d29922;
+    font-weight: 400;
+    opacity: 0.8;
+  }
+  .row.chg {
+    gap: var(--sp-3);
+  }
+  .row.chg .name {
+    color: var(--text-1);
+  }
+  .dirpart {
+    color: var(--text-3);
+    font-size: var(--fs-caption);
+  }
+  .repo {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    padding: 0 var(--sp-4) var(--sp-2);
+    color: var(--text-3);
+    font-size: var(--fs-caption);
   }
   .msg {
     padding: var(--sp-3) var(--sp-4);

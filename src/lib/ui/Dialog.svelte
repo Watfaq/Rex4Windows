@@ -9,13 +9,16 @@
     title: string;
     width?: number;
     onclose?: () => void;
+    /** Return false to keep it open (unsaved work, say). */
+    beforeclose?: () => boolean;
     children: Snippet;
     footer?: Snippet;
   };
-  let { open = $bindable(), title, width = 480, onclose, children, footer }: Props = $props();
+  let { open = $bindable(), title, width = 480, onclose, beforeclose, children, footer }: Props = $props();
   let box = $state<HTMLElement>();
 
   function close() {
+    if (beforeclose && beforeclose() === false) return;
     open = false;
     onclose?.();
   }

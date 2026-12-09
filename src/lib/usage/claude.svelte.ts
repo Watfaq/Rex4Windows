@@ -17,7 +17,7 @@ import { parseResetText, tokensOf } from "./format";
 
 export type Totals = { input: number; output: number; cache_read: number; cache_write: number; cost: number; messages: number };
 export type UWindow = { start: number; end: number; active: boolean; first: number; last: number; totals: Totals };
-export type USession = { id: string; cwd: string; file: string; first: number; last: number; model: string; totals: Totals; today: Totals; window: Totals };
+export type USession = { id: string; cwd: string; file: string; first: number; last: number; model: string; totals: Totals; today: Totals; window: Totals; pr?: { number: number; url: string } };
 export type ULimit = { ts: number; text: string; kind: string; reset_ms: number | null; session: string };
 export type Account = { uuid: string; email: string };
 export type Summary = {

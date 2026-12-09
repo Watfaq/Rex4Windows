@@ -6,6 +6,7 @@
   // another session.
   import { onMount } from "svelte";
   import { rex, type View } from "./rex";
+  import { settings } from "./settings.svelte";
 
   export type Place = { session_id: string; window_id?: string | null; block_id?: string | null };
   type Entry = Place & { label: string };
@@ -105,7 +106,8 @@
 
   onMount(() => {
     const down = (e: KeyboardEvent) => {
-      if (e.key === "Tab" && e.ctrlKey && !e.altKey && !e.metaKey) {
+      // Only with the setting tabs.ctrlTab "recent" (else Ctrl+Tab goes to the next tab).
+      if (e.key === "Tab" && e.ctrlKey && !e.altKey && !e.metaKey && (open || settings["tabs.ctrlTab"] === "recent")) {
         e.preventDefault();
         e.stopImmediatePropagation();
         if (e.shiftKey) prev();

@@ -62,12 +62,42 @@ class AgentStore {
       return;
     }
     delete this.skipped[key];
+    this.remember(key, true);
     try {
       await invoke<ForwardState>("agent_forward", { server: srv.id, session });
     } catch (e) {
       console.warn("agent_forward", e);
     }
     await this.refresh();
+  }
+
+  // Sessions this app forwards to, kept across restarts: a restart (or a dropped ssh) ends the
+  // forward, and the session's terminals would get "Connection refused" until it is opened again.
+  private remembered(): string[] {
+    try {
+      return JSON.parse(localStorage.getItem("rex4w.agentForwards") ?? "[]");
+    } catch {
+      return [];
+    }
+  }
+  private remember(key: string, on: boolean) {
+    const s = new Set(this.remembered());
+    on ? s.add(key) : s.delete(key);
+    localStorage.setItem("rex4w.agentForwards", JSON.stringify([...s]));
+  }
+  /** Forward again to the sessions it forwarded to that still exist on a connected server (at start, on
+   * reconnect, and now and then): a forward that ended (app restart, ssh dropped) comes back. */
+  async revive(srv: Pick<ServerInfo, "id" | "address">, sessions: string[], me: string | undefined) {
+    if (!this.wants(srv)) return;
+    await this.refresh();
+    for (const key of this.remembered().filter((k) => k.startsWith(`${srv.id}|`))) {
+      const session = key.slice(srv.id.length + 1);
+      if (!sessions.includes(session)) {
+        this.remember(key, false);
+        continue;
+      }
+      if (!this.of(srv.id, session)?.running) await this.ensure(srv, session, me);
+    }
   }
 
   async stop(server: string) {

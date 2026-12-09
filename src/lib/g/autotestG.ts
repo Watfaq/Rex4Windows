@@ -270,17 +270,18 @@ async function drawer(page: GPage, report: Record<string, any>) {
     const still = await rex.call(S, "com.superlogical.terminal.process", { session_id: s.session_id, block_id: bottom, args: {} }).catch((e) => `${e}`);
     check(r, "kept running", !!still?.child?.pid, still);
 
-    // Park both: the window closes; bringing one back makes a new tab.
+    // Park both: the window closes, and a shell tab keeps the session (Rex ends one with no pane in a window).
     await park(S, s.session_id, top);
     await park(S, s.session_id, bottom);
     await page.sleep(800);
     const empty = await rex.call(S, "session.view", { session_id: s.session_id });
-    check(r, "no windows left", !(empty.windows ?? []).length, empty.windows);
+    const left = (empty.windows ?? []).flatMap((w: any) => w.layers.flatMap((l: any) => leaves(l.layout).map((x) => x.block_id)));
+    check(r, "a shell tab keeps the session", (empty.windows ?? []).length === 1 && !left.includes(top) && !left.includes(bottom), left);
     await unpark(S, s.session_id, top);
     await page.sleep(800);
     const one = await rex.call(S, "session.view", { session_id: s.session_id });
     const ids = (one.windows ?? []).flatMap((w: any) => w.layers.flatMap((l: any) => leaves(l.layout).map((x) => x.block_id)));
-    check(r, "new tab holds it", ids.length === 1 && ids[0] === top, ids);
+    check(r, "brought back beside the pane in the active tab", ids.includes(top), ids);
     const rest = await listParked(S, s.session_id);
     check(r, "other still parked", rest.length === 1 && rest[0].block_id === bottom, rest);
   } finally {

@@ -1,0 +1,169 @@
+// Self-test for new sessions in a worktree of their own (worktree.rs, WorktreeDialog,
+// +page newProjectSession): REX4W_AUTOTEST=wt-all, run by `scripts\run-wt.ps1` (a throwaway
+// server, a temp registry, and real git repositories it makes: one on This PC and, if
+// Debian runs, one in its /tmp, each cloned from a bare origin and with uncommitted changes
+// in the main checkout). Nothing is typed into a shell; sessions it makes are ended.
+import { tick } from "svelte";
+import { invoke } from "@tauri-apps/api/core";
+import { rex, type Session } from "./rex";
+import { settings, setSetting } from "./settings.svelte";
+import { projects, worktreeOf } from "./projects/registry.svelte";
+import { joinPath } from "./projects/paths";
+
+type Out = Record<string, any>;
+const S = "local";
+export type CtxWT = {
+  openProject: (server: string, path: string) => Promise<string | undefined>;
+  endSession: (t: { server: string; session_id: string }, ask: boolean) => Promise<void>;
+  refreshSessions: (server: string) => Promise<void>;
+  current: () => { server: string; session_id: string } | null;
+  sessions: () => Record<string, Session[]>;
+};
+
+async function until<T>(f: () => T | Promise<T>, ms = 15000, step = 150): Promise<T | undefined> {
+  for (let t = 0; t < ms; t += step) {
+    const v = await f();
+    if (v) return v;
+    await new Promise((r) => setTimeout(r, step));
+  }
+  return undefined;
+}
+function check(r: Out, name: string, ok: boolean, detail?: unknown) {
+  (r.checks ??= {})[name] = ok;
+  if (!ok) (r.failed ??= []).push(detail === undefined ? name : `${name}: ${JSON.stringify(detail)}`);
+}
+const q = <T extends HTMLElement = HTMLElement>(s: string) => document.querySelector<T>(s);
+const row = (name: string) => q(`li.proj[data-project="${name}"]`);
+type Status = { repo: boolean; branch?: string; entries?: { path: string }[] };
+const status = (path: string) => invoke<Status>("rex_git_status", { server: S, path });
+const setInput = (el: HTMLInputElement | null, v: string) => {
+  if (!el) return;
+  el.value = v;
+  el.dispatchEvent(new Event("input", { bubbles: true }));
+};
+
+async function one(r: Out, tag: string, path: string, c: CtxWT) {
+  const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop()!;
+  const sid0 = await c.openProject(S, path);
+  check(r, `${tag}: main session opened`, !!sid0);
+  const plus = () => row(name)?.querySelector<HTMLElement>("[data-new-session]");
+  // "+": the dialog, with a name and origin's default branch.
+  plus()?.click();
+  const dlg = await until(() => q("[data-wt-dialog]"), 10000);
+  check(r, `${tag}: + asks for a worktree`, !!dlg);
+  const nameIn = q<HTMLInputElement>("[data-wt-name]");
+  check(r, `${tag}: name suggested`, nameIn?.value === "task-1", nameIn?.value);
+  check(r, `${tag}: branch follows the name`, q<HTMLInputElement>("[data-wt-branch]")?.value === "task-1");
+  check(r, `${tag}: can start from origin/main`, !!dlg?.textContent?.includes("origin/main"), dlg?.textContent);
+  q("[data-wt-create]")?.click();
+  const wtSid = await until(() => {
+    const s = c.current();
+    return s && s.session_id !== sid0 && worktreeOf(S, s.session_id) ? s.session_id : undefined;
+  }, 30000);
+  const wt = wtSid ? worktreeOf(S, wtSid)?.wt : undefined;
+  check(r, `${tag}: a session in the worktree`, !!wt && /[\\/]\.claude[\\/]worktrees[\\/]task-1$/.test(wt.path) && wt.branch === "task-1", { wt, err: q("[data-wt-error]")?.textContent });
+  const label = (c.sessions()[S] ?? []).find((s) => s.session_id === wtSid)?.label;
+  check(r, `${tag}: named after the worktree`, label === `${name}-task-1`, label);
+  if (wt) {
+    const st = await status(wt.path);
+    check(r, `${tag}: worktree on its branch, clean`, st.repo && st.branch === "task-1" && !(st.entries ?? []).length, st);
+    const main = await status(path);
+    check(r, `${tag}: main checkout keeps its branch and changes`, main.branch === "main" && (main.entries ?? []).some((e) => e.path === "README.md"), main);
+    // The project's sessions (expanded) show the branch.
+    if (!row(name)?.querySelector(".sessions")) row(name)?.querySelector<HTMLElement>(".proj-chev")?.click();
+    await tick();
+    const chip = await until(() => q(`[data-session-branch="task-1"]`), 5000);
+    check(r, `${tag}: session row shows the branch`, !!chip);
+  }
+  // A branch that exists: said in the dialog, nothing made.
+  plus()?.click();
+  await until(() => q("[data-wt-dialog]"), 8000);
+  check(r, `${tag}: next name`, q<HTMLInputElement>("[data-wt-name]")?.value === "task-2", q<HTMLInputElement>("[data-wt-name]")?.value);
+  setInput(q("[data-wt-branch]"), "task-1");
+  await tick();
+  q("[data-wt-create]")?.click();
+  const err = await until(() => q("[data-wt-error]")?.textContent, 15000);
+  check(r, `${tag}: an existing branch is refused`, /already exists/.test(err ?? ""), err);
+  // From the current HEAD, a branch name of its own.
+  setInput(q("[data-wt-branch]"), "feat/x");
+  const cur = [...document.querySelectorAll<HTMLElement>("[data-wt-dialog] button")].find((b) => /Current/.test(b.textContent ?? ""));
+  cur?.click();
+  await tick();
+  const before2 = { branch: q<HTMLInputElement>("[data-wt-branch]")?.value, cur: cur?.outerHTML.slice(0, 200), create: q("[data-wt-create]")?.outerHTML.slice(0, 200) };
+  q("[data-wt-create]")?.click();
+  const wt2Sid = await until(() => {
+    const s = c.current();
+    return s && worktreeOf(S, s.session_id)?.wt.name === "task-2" ? s.session_id : undefined;
+  }, 30000);
+  const wt2 = wt2Sid ? worktreeOf(S, wt2Sid)?.wt : undefined;
+  check(r, `${tag}: from HEAD, its own branch name`, wt2?.branch === "feat/x", { wt2, err: q("[data-wt-error]")?.textContent, before2 });
+  if (q("[data-wt-dialog]")) (q("[data-wt-dialog]")?.closest(".dialog")?.querySelector("footer button:not([data-wt-create]):not([data-wt-main])") as HTMLElement | null)?.click();
+  await tick();
+  // Shift+click: the main checkout, no dialog.
+  const nBefore = (c.sessions()[S] ?? []).length;
+  plus()?.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true, shiftKey: true }));
+  await until(() => (c.sessions()[S] ?? []).length > nBefore, 10000);
+  const mainSid = c.current()?.session_id;
+  check(r, `${tag}: Shift+click makes a session in the main checkout`, !q("[data-wt-dialog]") && !!mainSid && !worktreeOf(S, mainSid) && mainSid !== sid0, { mainSid });
+
+  // Ending a clean worktree session: offered, and removed with its branch.
+  if (wtSid && wt) {
+    await c.endSession({ server: S, session_id: wtSid }, false);
+    const ask = await until(() => q("[data-wt-gone]"), 15000);
+    check(r, `${tag}: ending a clean one offers to remove it`, ask?.getAttribute("data-wt-gone") === "task-1");
+    q("[data-wt-remove]")?.click();
+    const gone = await until(async () => {
+      const s = await invoke<{ exists: boolean }>("rex_worktree_state", { server: S, path: wt.path, branch: wt.branch }).catch(() => ({ exists: false }));
+      return !s.exists;
+    }, 15000);
+    const info = await invoke<{ name: string }>("rex_worktree_info", { server: S, path });
+    check(r, `${tag}: removed, with its branch`, !!gone && info.name === "task-1" && !worktreeOf(S, wtSid), info);
+  }
+  // Ending one with uncommitted work: kept, not offered.
+  if (wt2Sid && wt2) {
+    await invoke("rex_file_write", { server: S, path: joinPath(wt2.path, "work.txt"), text: "unsaved work\n", bom: false, expect: null, force: true });
+    await c.endSession({ server: S, session_id: wt2Sid }, false);
+    await new Promise((ok) => setTimeout(ok, 2500));
+    const st = await invoke<{ exists: boolean; dirty: boolean; safe: boolean }>("rex_worktree_state", { server: S, path: wt2.path, branch: wt2.branch });
+    check(r, `${tag}: uncommitted work is kept, not offered`, !q("[data-wt-gone]") && st.exists && st.dirty && !st.safe, st);
+    // Even asked directly, removing it is refused.
+    const refused = await invoke("rex_worktree_remove", { server: S, path: wt2.path, branch: wt2.branch }).then(() => false, () => true);
+    check(r, `${tag}: removing it is refused`, refused);
+  }
+}
+
+export async function autotestWT(name: string, out: Out, c: CtxWT) {
+  const r: Out = {};
+  out.wt = r;
+  out.name = name;
+  const before = new Set(((await rex.call(S, "session.list").catch(() => ({ sessions: [] }))).sessions ?? []).map((s: Session) => s.session_id));
+  try {
+    settings["sidebar.view"] = "projects";
+    setSetting("projects.worktree", true);
+    const scan = await invoke<{ repos: { name: string; path: string; distro?: string }[] }>("rex_projects_scan", { server: S, roots: [], refresh: true });
+    const local = scan.repos.find((x) => x.name === "wt-local" && !x.distro);
+    check(r, "temp repository found", !!local, scan.repos);
+    if (local) await one(r, "This PC", local.path, c);
+    const w = scan.repos.find((x) => x.name === "wt-wsl" && x.distro);
+    r.wslRan = !!w;
+    if (w) await one(r, "WSL", w.path, c);
+    // The setting off: + is the main checkout again.
+    setSetting("projects.worktree", false);
+    if (local) {
+      const n = (c.sessions()[S] ?? []).length;
+      row("wt-local")?.querySelector<HTMLElement>("[data-new-session]")?.click();
+      await until(() => (c.sessions()[S] ?? []).length > n, 10000);
+      check(r, "setting off: + makes a session in the main checkout", !q("[data-wt-dialog]") && !worktreeOf(S, c.current()?.session_id ?? ""));
+    }
+    r.registry = projects.list.map((p) => ({ name: p.name, wts: p.hosts.flatMap((h) => h.worktrees ?? []).length }));
+  } catch (e) {
+    r.error = `${e}`;
+  } finally {
+    setSetting("projects.worktree", true);
+    await c.refreshSessions(S).catch(() => {});
+    const now = ((await rex.call(S, "session.list").catch(() => ({ sessions: [] }))).sessions ?? []) as Session[];
+    for (const s of now) if (!before.has(s.session_id)) await rex.call(S, "session.destroy", { session_id: s.session_id }).catch(() => {});
+  }
+  const checks = Object.values(r.checks ?? {});
+  r.summary = `${checks.filter(Boolean).length}/${checks.length} passed`;
+}

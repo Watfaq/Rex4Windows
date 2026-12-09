@@ -8,13 +8,15 @@
   import { FitAddon } from "@xterm/addon-fit";
   import { WebglAddon } from "@xterm/addon-webgl";
   import { SearchAddon } from "@xterm/addon-search";
+  import { urlLinkProvider, osc8Handler, watchClicks } from "$lib/termLinks";
   import SearchBar from "./SearchBar.svelte";
   import { exportBlock, type ExportFormat } from "./exportTerm";
   import "@xterm/xterm/css/xterm.css";
   import { toRexKey, textKey } from "./keys";
   import { settings, theme, terminalFontFamily } from "./settings.svelte";
   import { terminalTheme, minimumContrast } from "./terminalTheme";
-  import { mirrorInput } from "./broadcast.svelte";
+  import { mirrorInput, broadcast, inBroadcast } from "./broadcast.svelte";
+  import { secretInput } from "./inputGuard";
   import * as pool from "./webglPool";
   import Menu, { type MenuItem } from "./ui/Menu.svelte";
 
@@ -29,9 +31,11 @@
     /** For the right-click menu. */
     onsplit?: (direction: "horizontal" | "vertical") => void;
     onclosepane?: () => void;
+    /** Park the pane in the drawer. */
+    onpark?: () => void;
     onfocus?: () => void;
   };
-  let { server, sessionId, blockId, clientId, focused, visible = true, onfocus, onsplit, onclosepane }: Props = $props();
+  let { server, sessionId, blockId, clientId, focused, visible = true, onfocus, onsplit, onclosepane, onpark }: Props = $props();
 
   let host: HTMLElement;
   let term: Terminal;
@@ -167,7 +171,7 @@
   /** Save the block's content; `path` skips the save dialog. */
   export async function exportContent(format: ExportFormat, path?: string) {
     try {
-      const r = await exportBlock(server, sessionId, blockId, format, path);
+      const r = await exportBlock(server, sessionId, blockId, format, path, { background: colors.background, foreground: colors.foreground, font: terminalFontFamily() });
       if (r && !path) flash(`Saved ${r.path}`);
       return r;
     } catch (e) {
@@ -178,8 +182,9 @@
   // ---- clipboard
   let wrapEl: HTMLDivElement;
   let ctx = $state<{ x: number; y: number } | null>(null);
-  /** Text held back by the multi-line paste warning. */
+  /** Text held back by the multi-line paste warning, or the password-prompt warning. */
   let pending = $state<string | null>(null);
+  let pendingSecret = $state(false);
 
   function writeClipboard(t: string) {
     if (!t) return;
@@ -212,23 +217,43 @@
       t = r.text ?? "";
     }
     if (!t) return;
-    if (settings["terminal.warnMultilinePaste"] && t.trimEnd().includes("\n")) {
+    // A password prompt: several lines, or a paste while broadcasting, ask first
+    // (a password and then more text would run as commands).
+    const many = t.trimEnd().includes("\n");
+    if ((many || inBroadcast(server, sessionId, blockId)) && (await secretInput(server, sessionId, blockId))) {
       pending = t;
+      pendingSecret = true;
+      return;
+    }
+    if (settings["terminal.warnMultilinePaste"] && many) {
+      pending = t;
+      pendingSecret = false;
       return;
     }
     sendInput({ paste: t });
     term.focus();
   }
   function confirmPaste(ok: boolean) {
-    if (ok && pending) sendInput({ paste: pending });
+    if (ok && pending) {
+      // Into a password prompt it goes to this pane only.
+      if (pendingSecret) {
+        queue.push({ paste: pending });
+        if (!sending) flush();
+      } else sendInput({ paste: pending });
+    }
     pending = null;
+    pendingSecret = false;
     term.focus();
   }
+  // Paste first (Copy above it when there is a selection): the usual right-click is one more click.
   const menuItems = (): MenuItem[] => [
-    { label: "Copy", icon: "copy", keys: "Ctrl+C", disabled: !term?.hasSelection(), run: copySelection },
+    ...(term?.hasSelection() ? ([{ label: "Copy", icon: "copy", keys: "Ctrl+C", run: copySelection }] as MenuItem[]) : []),
     { label: "Paste", icon: "paste", keys: "Ctrl+V", run: () => pasteClipboard() },
+    "sep",
     { label: "Select all", icon: "select-all", run: () => (term.selectAll(), term.focus()) },
     { label: "Find…", icon: "search", keys: "Ctrl+Shift+F", run: openSearch },
+    { label: "Save output (HTML)…", icon: "download", run: () => exportContent("html").catch(() => {}) },
+    { label: "Save output (text)…", icon: "file", run: () => exportContent("text").catch(() => {}) },
     "sep",
     ...(onsplit
       ? ([
@@ -236,6 +261,7 @@
           { label: "Split down", icon: "split-down", run: () => onsplit("vertical") },
         ] as MenuItem[])
       : []),
+    ...(onpark ? ([{ label: "Park in drawer", icon: "drawer", keys: settings["keys.park"], run: onpark }] as MenuItem[]) : []),
     ...(onclosepane ? ([{ label: "Close pane", icon: "pane-close", run: onclosepane }] as MenuItem[]) : []),
   ];
 
@@ -327,6 +353,12 @@
     if (v && host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
   });
 
+  /** Over a link: say a click opens it. */
+  function linkHint(on: boolean) {
+    if (on) host.title = "Click to open the link";
+    else host.removeAttribute("title");
+  }
+
   onMount(() => {
     term = new Terminal({
       fontFamily: terminalFontFamily(),
@@ -339,12 +371,15 @@
       scrollback: 10000,
       theme: colors,
       minimumContrastRatio: minimumContrast(theme.resolved),
+      linkHandler: osc8Handler((on) => linkHint(on)),
     });
     fit = new FitAddon();
     term.loadAddon(fit);
     searchAddon = new SearchAddon({ highlightLimit: 2000 });
     term.loadAddon(searchAddon);
+    term.registerLinkProvider(urlLinkProvider(term, (on) => linkHint(on)));
     term.open(host);
+    watchClicks(host);
     pool.register(blockId, attachWebgl, detachWebgl);
     pool.setVisible(blockId, visible);
     (window as any).__rexTerms ??= {};
@@ -399,7 +434,8 @@
     // Right-click: the menu, or copy/paste like Windows Terminal when set so.
     host.addEventListener("contextmenu", (e) => {
       e.preventDefault();
-      if (settings["terminal.rightClickPaste"]) {
+      // Right-click opens the menu; with "right-click pastes directly" on, Shift+right-click does.
+      if (settings["terminal.rightClickPastes"] && !e.shiftKey) {
         term.hasSelection() ? copySelection() : pasteClipboard();
         return;
       }
@@ -428,15 +464,24 @@
 <div class="wrap" class:focused style="background:{colors.background}" bind:this={wrapEl}>
   <div class="xterm-host" bind:this={host}></div>
   {#if notice}<div class="notice">{notice}</div>{/if}
+  {#if broadcast.paused === blockId && inBroadcast(server, sessionId, blockId)}
+    <div class="notice secret" data-secret-paused>Password prompt: what you type here isn't sent to the other panes</div>
+  {/if}
   {#if ctx}
     <div class="ctx-anchor" style="left:{ctx.x}px;top:{ctx.y - 4}px">
       <Menu items={menuItems()} open={!!ctx} onclose={() => ((ctx = null), term.focus())} align="left" label="Terminal" />
     </div>
   {/if}
   {#if pending}
-    <div class="paste-warn" role="alertdialog" aria-label="Paste several lines?">
-      <div class="pw-title">Paste {pending.trimEnd().split("\n").length} lines?</div>
-      <pre>{pending.length > 400 ? pending.slice(0, 400) + "…" : pending}</pre>
+    {@const nLines = pending.trimEnd().split("\n").length}
+    <div class="paste-warn" class:secret={pendingSecret} role="alertdialog" aria-label={pendingSecret ? "Paste into a password prompt?" : "Paste several lines?"}>
+      {#if pendingSecret}
+        <div class="pw-title">This terminal is asking for a password</div>
+        <div class="pw-sub">Paste {nLines > 1 ? `${nLines} lines` : "it"} here anyway? Text after the first line would run as commands.{#if inBroadcast(server, sessionId, blockId)} It goes to this pane only.{/if}</div>
+      {:else}
+        <div class="pw-title">Paste {nLines} lines?</div>
+      {/if}
+      {#if !pendingSecret}<pre>{pending.length > 400 ? pending.slice(0, 400) + "…" : pending}</pre>{/if}
       <div class="pw-actions">
         <button class="pw-btn accent" onclick={() => confirmPaste(true)}>Paste</button>
         <button class="pw-btn" onclick={() => confirmPaste(false)}>Cancel</button>
@@ -483,6 +528,18 @@
   }
   .pw-title {
     font-weight: var(--fw-semibold);
+  }
+  .pw-sub {
+    margin: var(--sp-3) 0 var(--sp-5);
+    color: var(--text-2);
+    font-size: var(--fs-caption);
+  }
+  .paste-warn.secret {
+    border-left: 3px solid var(--warn);
+  }
+  .notice.secret {
+    top: auto;
+    bottom: 6px;
   }
   .paste-warn pre {
     max-height: 120px;

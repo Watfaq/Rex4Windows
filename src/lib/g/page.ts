@@ -13,6 +13,7 @@ type Ctx = {
   side: (t: SideTab | null) => void;
   templates: () => void;
   park: (block: string) => unknown;
+  parkKeys?: string;
   opened: (server: string, session_id: string) => unknown;
 };
 
@@ -45,7 +46,7 @@ export function gActions(c: Ctx): ClientAction[] {
   );
   if (c.focused) {
     const b = c.focused;
-    a.push({ name: "pane.park", title: "Park Pane in Drawer", category: "Pane", keywords: "detach hide", run: () => c.park(b) });
+    a.push({ name: "pane.park", title: "Park Pane in Drawer", category: "Pane", keys: c.parkKeys, keywords: "detach hide drawer keep running", run: () => c.park(b) });
   }
   return a;
 }

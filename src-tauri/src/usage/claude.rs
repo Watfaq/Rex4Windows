@@ -94,6 +94,19 @@ struct Sess {
     first: i64,
     last: i64,
     model: u16,
+    /// The pull request Claude Code linked to the session (its `pr-link` records), the latest.
+    pr: Option<(u64, String)>,
+}
+
+#[derive(Deserialize)]
+struct PrLink {
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(rename = "prNumber")]
+    pr_number: Option<u64>,
+    #[serde(rename = "prUrl")]
+    pr_url: Option<String>,
+    timestamp: Option<String>,
 }
 
 /// The Claude account a host's Claude Code is signed in to.
@@ -254,7 +267,7 @@ impl Store {
             Some(&i) => i,
             None => {
                 let i = self.sessions.len() as u32;
-                self.sessions.push(Sess { id: id.to_string(), cwd: String::new(), file: file.to_string(), first: ts, last: ts, model: u16::MAX });
+                self.sessions.push(Sess { id: id.to_string(), cwd: String::new(), file: file.to_string(), first: ts, last: ts, model: u16::MAX, pr: None });
                 self.sess_idx.insert(id.to_string(), i);
                 i
             }
@@ -276,6 +289,19 @@ impl Store {
 
     fn line(&mut self, file: &str, raw: &[u8], horizon: i64) {
         self.lines += 1;
+        // {"type":"pr-link","sessionId":…,"prNumber":…,"prUrl":…}: the PR the session made or works on.
+        if memfind(raw, b"\"pr-link\"") {
+            if let Ok(p) = serde_json::from_slice::<PrLink>(raw) {
+                if let (Some(sid), Some(n), Some(url)) = (p.session_id, p.pr_number, p.pr_url) {
+                    if url.starts_with("https://") {
+                        let ts = p.timestamp.as_deref().and_then(parse_ts).unwrap_or(0);
+                        let si = self.session(&sid, None, file, ts);
+                        self.sessions[si as usize].pr = Some((n, url));
+                    }
+                }
+            }
+            return;
+        }
         let has_usage = memfind(raw, b"\"usage\"");
         let maybe_limit = memfind(raw, b"limit");
         if !has_usage && !maybe_limit {
@@ -412,6 +438,7 @@ impl Store {
                     totals: *all,
                     today: *td,
                     window: block_sess.get(&i).copied().unwrap_or_default(),
+                    pr: s.pr.as_ref().map(|(n, u)| PrOut { number: *n, url: u.clone() }),
                 })
             })
             .collect();
@@ -498,6 +525,15 @@ pub struct SessionOut {
     pub today: Totals,
     /// Usage inside the current 5-hour window.
     pub window: Totals,
+    /// The pull request Claude Code linked to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr: Option<PrOut>,
+}
+
+#[derive(Serialize, Debug, Clone)]
+pub struct PrOut {
+    pub number: u64,
+    pub url: String,
 }
 
 #[derive(Serialize, Debug)]
@@ -691,6 +727,22 @@ mod tests {
         assert_eq!(parse_ts("2026-12-07T10:00:00+02:00"), parse_ts("2026-12-07T08:00:00Z"));
     }
 
+    #[test]
+    fn pr_link() {
+        let mut s = Store::default();
+        let t0 = parse_ts("2026-12-07T08:20:00Z").unwrap();
+        let data = [
+            line("2026-12-07T08:20:00Z", "m1", "r1", "claude-sonnet-4-5", 10, 20),
+            r#"{"type":"pr-link","sessionId":"s1","prNumber":7,"prUrl":"https://github.com/o/r/pull/7","prRepository":"o/r","timestamp":"2026-12-07T08:21:00Z"}"#.to_string(),
+            r#"{"type":"pr-link","sessionId":"s1","prNumber":8,"prUrl":"javascript:alert(1)","timestamp":"2026-12-07T08:22:00Z"}"#.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        s.feed("f", data.as_bytes(), 0);
+        let sum = s.summary(t0 + 3_600_000, t0 - 3_600_000);
+        let pr = sum.sessions[0].pr.as_ref().unwrap();
+        assert_eq!((pr.number, pr.url.as_str()), (7, "https://github.com/o/r/pull/7"));
+    }
     #[test]
     fn dedupe_and_windows() {
         let mut s = Store::default();

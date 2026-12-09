@@ -7,6 +7,8 @@
     category: string;
     args?: Record<string, unknown>;
     keywords?: string;
+    /** The app's own shortcut for it (shortcuts.ts form), shown beside the server's bindings. */
+    keys?: string;
     run: () => unknown;
   };
 
@@ -143,7 +145,7 @@
         title: a.title,
         detail: a.name,
         category: a.category,
-        keys: keysFor(a.name, a.args),
+        keys: a.keys ? [a.keys, ...keysFor(a.name, a.args)] : keysFor(a.name, a.args),
         kind: "client",
         run: a.run,
       });

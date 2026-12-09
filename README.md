@@ -36,21 +36,51 @@ terminals you leave running on a server are one click away from a Windows deskto
   running WSL distros, or on an SSH server), or any folder. New tabs and splits start in the
   project; a project can keep its own layout and live on several hosts. Sessions already working
   in a project's folder show under it; everything else is under "Other".
+- **A worktree per session.** + on a git project asks for a name and makes
+  `.claude/worktrees/<name>` on a new branch (from origin's default branch, fetched first, or
+  HEAD), on This PC, in WSL or over SSH, so a new session can switch branches while the main
+  checkout has changes. Ending it offers to remove worktree and branch only when nothing would be
+  lost. Shift+click or a setting for the main checkout.
 - **WSL without the friction.** WSL repos open as WSL shells in that folder; type `/home/you/x`
   and it opens in your default distro, `/mnt/c/x` is `C:\x` (and `C:\x` is `/mnt/c/x` on a WSL
   server). WSL tabs get your SSH agent, and pasted screenshots arrive as paths WSL can read.
-- **Agent dashboard.** Programs that report their status with Rex's OSC 7501 sequence (coding
-  agents, builds, test runners) show as working, waiting for you, done or failed, on every server.
-  Click a row to jump to its pane; a toast and the tray tell you when something waits.
+- **Agent dashboard and "Needs you".** Programs that report their status with Rex's OSC 7501
+  sequence (coding agents, builds, test runners) show as working, waiting for you, done or failed,
+  on every server, and on their tab in the sidebar. Ctrl+Shift+A lists what waits for you, with
+  the end of its output, and answers it (Enter, 1/2/3, y, Esc or a line of text) without leaving
+  where you are; a toast and the tray tell you when something waits.
+- **Tabs agents open** (`rex run` from a pane) fold into an "Agent tabs" row in the sidebar and a
+  chip on the tab strip, opening in place, so they don't bury your own.
+- **Pull requests.** The side panel lists the PRs of the tab's panes (the branch's PR, and those
+  the Claude Code conversation in it worked on or mentions), with checks, reviews and a large
+  view: description, conversation, files as a tree with GitHub-style diffs; review, comment,
+  merge, check out. **AutoFix** (off by default) hands failed checks and new review comments to
+  the Claude Code pane in the tab, asking first or on its own.
+- **Files and changes.** Preview files (code highlighted, Markdown rendered, images) and edit them
+  in place (Ctrl+S); the Changes page shows the git status of each repository the tab works in,
+  with a diff per file.
+- **Find anything.** Ctrl+Shift+G searches the scrollback of every terminal on every server;
+  Ctrl+Shift+J jumps to a session, tab or pane by name.
+- **Tab names that mean something.** A tab you haven't named shows the title its program sets,
+  such as Claude Code's task summary (also from WSL), or "program — folder".
+- **Back after a reboot.** Every session's tabs, splits, folders and Claude Code conversations
+  are noted; when the Rex server restarts (a reboot, an update) the tabs it lost come back by
+  themselves, shells in the same folders and Claude Code with `claude --resume`, with Undo.
 - **Usage at a glance.** CPU and memory per server and per pane, and Claude Code token use and
   estimated cost with its 5-hour and weekly reset windows, read from Claude Code's own transcripts
   on each host (no credentials, no Anthropic API calls).
 - **Your SSH keys everywhere.** Terminals use this PC's SSH agent (1Password, Windows OpenSSH), on
   This PC, inside WSL tabs (a socket in the distro) and, forwarded per session, on SSH servers,
-  so `git push` just works. Splitting a WSL pane opens the same distro.
+  so `git push` just works. Splitting a WSL pane opens the same distro. The WSL agent socket and
+  the forwards come back by themselves after a restart or a dropped connection.
 - **Icons that tell you where you are**: the OS of each server, and the program or coding agent
   in each session, tab and pane.
 - **Undo close.** Ctrl+Shift+T brings back a closed pane, tab or session for about a minute.
+- **Keys and mouse.** Every shortcut is rebindable (hold Ctrl+Shift to see them); middle-click
+  closes a tab (on the tab strip or in the sidebar), right-click gives a menu everywhere, the
+  mouse's back/forward buttons walk your focus history, and an optional key bar sends Enter, Esc,
+  Tab, arrows, 1/2/3 and Ctrl+C to the pane with a click. The window keeps its size, position
+  and panel widths.
 - **Broadcast input** to several panes, **command palette** (Ctrl+Shift+P) with your Rex actions
   and key bindings, **scrollback search** and **export** (text, ANSI or HTML).
 - **Files and ports.** Browse a remote pane's folder, upload by dropping files, download with a

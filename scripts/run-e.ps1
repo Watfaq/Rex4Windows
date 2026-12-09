@@ -19,12 +19,17 @@ $env:REX_PIPE = '\\.\pipe\rex4w-test-e'
 $env:REX4W_AUTOTEST = $Scenario
 $env:REX4W_AGENT_PIPE = "\\.\pipe\rex4w-test-agent-$PID"
 $env:REX4W_AGENT_UPSTREAM = "\\.\pipe\rex4w-test-agent-none-$PID"
+# The WSL agent socket's watch: a distros file of the test's own, looked at every 3 s.
+$env:REX4W_AGENT_DISTROS_FILE = "$env:TEMP\rex4w-test-agent-distros-$PID.txt"
+$env:REX4W_AGENT_WATCH_SECS = "3"
 $env:REX4W_PASTE_DIR = "$t\rex4w-paste"
 # e-copy writes the real clipboard: keep what was on it and put it back.
 $clipSaved = if ($Scenario -eq "e-copy") { Get-Clipboard -Raw } else { $null }
 $out = "$t\logs\e.out"; $err = "$t\logs\e.err"
 $p = Start-Process -WindowStyle Hidden -PassThru $Exe -RedirectStandardOutput $out -RedirectStandardError $err
-Remove-Item Env:REX4W_AUTOTEST, Env:REX_PIPE, Env:REX4W_AGENT_PIPE, Env:REX4W_AGENT_UPSTREAM, Env:REX4W_PASTE_DIR -ErrorAction SilentlyContinue
+Remove-Item Env:REX4W_AUTOTEST, Env:REX_PIPE, Env:REX4W_AGENT_PIPE, Env:REX4W_AGENT_UPSTREAM, Env:REX4W_AGENT_WATCH_SECS, Env:REX4W_PASTE_DIR -ErrorAction SilentlyContinue
+Remove-Item "$env:TEMP\rex4w-test-agent-distros-$PID.txt" -ErrorAction SilentlyContinue
+Remove-Item Env:REX4W_AGENT_DISTROS_FILE -ErrorAction SilentlyContinue
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 while ((Get-Date) -lt $deadline) {
   Start-Sleep -Milliseconds 700

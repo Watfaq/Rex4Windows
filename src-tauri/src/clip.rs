@@ -77,6 +77,32 @@ pub fn save_png(width: u32, height: u32, rgba: &[u8]) -> Result<PathBuf, String>
     Ok(path)
 }
 
+/// Put copies of `paths` in a fresh `…\up-<stamp>\rex4w-paste` folder and return
+/// that folder, for uploading as a whole into a folder on a server that may not
+/// have `rex4w-paste` yet (a copy of a folder creates it there, or merges into it).
+/// Staged folders older than a day are removed.
+#[tauri::command]
+pub fn clipboard_stage_upload(paths: Vec<String>) -> Result<String, String> {
+    let base = paste_dir();
+    if let Ok(rd) = std::fs::read_dir(&base) {
+        let day = std::time::Duration::from_secs(24 * 3600);
+        for e in rd.flatten() {
+            let old = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|age| age > day);
+            if old && e.file_name().to_string_lossy().starts_with("up-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+    let dir = base.join(format!("up-{}", chrono_like_stamp())).join("rex4w-paste");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    for p in &paths {
+        let src = PathBuf::from(p);
+        let name = src.file_name().ok_or_else(|| format!("{p}: not a file"))?;
+        std::fs::copy(&src, dir.join(name)).map_err(|e| format!("{p}: {e}"))?;
+    }
+    Ok(dir.display().to_string())
+}
+
 /// Milliseconds since 1970, plus a counter so two pastes in one millisecond differ.
 fn chrono_like_stamp() -> String {
     use std::sync::atomic::{AtomicU32, Ordering};

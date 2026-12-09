@@ -78,14 +78,14 @@ pub fn rex_projects_save(app: AppHandle, projects: Value) -> CmdResult<()> {
 
 /// How a server's folders are reached.
 #[derive(Clone, Debug, PartialEq)]
-enum Fs {
+pub(crate) enum Fs {
     Local,
     /// A distro's files through `\\wsl.localhost\<distro>`.
     Wsl(String),
     Ssh(String),
 }
 
-fn fs_of(state: &AppState, server: &str) -> CmdResult<Fs> {
+pub(crate) fn fs_of(state: &AppState, server: &str) -> CmdResult<Fs> {
     let s = state.server(server)?;
     match s.kind.as_str() {
         "local" => Ok(Fs::Local),
@@ -148,7 +148,7 @@ async fn run_output(mut c: Command, timeout: Duration) -> CmdResult<Vec<u8>> {
     Ok(out.stdout)
 }
 
-fn ssh(dest: &str, script: &str) -> Command {
+pub(crate) fn ssh(dest: &str, script: &str) -> Command {
     let mut c = Command::new("ssh");
     c.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"])
         .args(["--", dest, "sh", "-c", &crate::usage::remote::quote(script)]);
@@ -382,7 +382,7 @@ pub fn parse_default_distro(listing: &str) -> Option<String> {
 
 /// The distro a Linux path typed on This PC means: the default one (else the
 /// first that isn't Docker's). Self-tests: `REX4W_PROJECT_WSL`.
-async fn wsl_default_distro() -> Option<String> {
+pub(crate) async fn wsl_default_distro() -> Option<String> {
     if autotest() {
         return std::env::var("REX4W_PROJECT_WSL").ok().filter(|d| !d.is_empty());
     }
@@ -391,7 +391,7 @@ async fn wsl_default_distro() -> Option<String> {
 }
 
 /// `C:\x`, `C:/x` or `C:` → (`c`, `x`).
-fn drive_path(p: &str) -> Option<(char, String)> {
+pub(crate) fn drive_path(p: &str) -> Option<(char, String)> {
     let b = p.as_bytes();
     if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b.len() == 2 || b[2] == b'\\' || b[2] == b'/') {
         let rest = p[2..].replace('\\', "/").trim_matches('/').to_string();

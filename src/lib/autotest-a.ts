@@ -6,6 +6,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { rex, leaves, SHELL, type Session, type View, type Win } from "./rex";
 import type { Moves } from "./moves";
+import { settings } from "./settings.svelte";
 import type { status as Status } from "./status.svelte";
 
 export type Ctx = {
@@ -192,7 +193,9 @@ async function scenarioMru(c: Ctx, out: Record<string, unknown>) {
   await until(() => c.activeWindow()?.window_id !== first.window_id);
   const second = c.activeWindow()!;
   await sleep(500);
-  // Ctrl+Tab: back to the first tab, live, with the switcher open.
+  // Ctrl+Tab: back to the first tab, live, with the switcher open (setting "recent";
+  // by default Ctrl+Tab goes to the next tab, t-all checks that). In memory only.
+  settings["tabs.ctrlTab"] = "recent";
   key("keydown", "Control", "ControlLeft", { ctrlKey: true });
   key("keydown", "Tab", "Tab", { ctrlKey: true });
   await sleep(800);

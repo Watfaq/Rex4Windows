@@ -25,10 +25,13 @@
 </div>
 
 <style>
+  /* Always reachable: above side panels, dialogs and their smoke (z-index 5000). */
   .caption {
     display: flex;
     align-self: stretch;
     flex: none;
+    position: relative;
+    z-index: 6000;
   }
   .cb {
     width: 46px;

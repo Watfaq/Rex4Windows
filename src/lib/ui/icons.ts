@@ -67,7 +67,17 @@ export const icons = {
   spark: `<path d="M8 2.25c.45 2.9 2.1 4.6 5 5.05v.05c-2.9.45-4.55 2.15-5 5.05-.45-2.9-2.1-4.6-5-5.05v-.05c2.9-.45 4.55-2.15 5-5.05z"/>`,
   gauge: `<path d="M2.5 11.25a5.5 5.5 0 1 1 11 0"/><path d="M8 11.25l2.75-3.25"/>`,
   clock: `<circle cx="8" cy="8" r="5.75"/><path d="M8 4.75V8l2.25 1.5"/>`,
+  diff: `<path d="M5 2.5v5M2.5 5h5M2.5 12h5"/><path d="M10 2.5h3a1.5 1.5 0 0 1 1.5 1.5v8A1.5 1.5 0 0 1 13 13.5h-3"/>`,
   edit: `<path d="M10.5 3l2.5 2.5L6 12.5l-3.25.75L3.5 10z"/>`,
+  // Pull requests (GitHub's shapes, redrawn on the 16 grid).
+  "pr-open": `<circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="12.25" r="1.5"/><path d="M4.5 5.25v5.5M11.5 10.75V6.5a2 2 0 0 0-2-2H7.5M9 3l-1.5 1.5L9 6"/>`,
+  "pr-merged": `<circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="8.5" r="1.5"/><path d="M4.5 5.25v5.5M4.5 5.5c0 2 1.5 3 3.5 3h2"/>`,
+  "pr-closed": `<circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="12.25" r="1.5"/><path d="M4.5 5.25v5.5M11.5 10.75V8M10 3l3 3M13 3l-3 3"/>`,
+  "pr-draft": `<circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="12.25" r="1.5"/><path d="M4.5 5.25v5.5M11.5 4v.5M11.5 6.75v.5M11.5 9.5v.5"/>`,
+  comment: `<path d="M2.75 4a1.25 1.25 0 0 1 1.25-1.25h8A1.25 1.25 0 0 1 13.25 4v6a1.25 1.25 0 0 1-1.25 1.25H7.5l-3 2.25v-2.25H4A1.25 1.25 0 0 1 2.75 10z"/>`,
+  code: `<path d="M5.5 4.5L2 8l3.5 3.5M10.5 4.5L14 8l-3.5 3.5"/>`,
+  eye: `<path d="M1.75 8s2.25-4.25 6.25-4.25S14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z"/><circle cx="8" cy="8" r="1.75"/>`,
+  branch: `<circle cx="4.5" cy="3.75" r="1.5"/><circle cx="4.5" cy="12.25" r="1.5"/><circle cx="11.5" cy="5" r="1.5"/><path d="M4.5 5.25v5.5M11.5 6.5c0 2.5-2 3-4 3.25-1.5.2-3 .5-3 1"/>`,
 } as const;
 
 export type IconName = keyof typeof icons;

@@ -61,11 +61,17 @@ export type View = {
   windows: Win[] | null;
 };
 
+/** Told of every call that succeeded (tabOrigin notes what this app made). */
+export const callWatchers: ((server: string, method: string, payload: any, result: any) => void)[] = [];
+
 export const rex = {
   servers: () => invoke<ServerInfo[]>("rex_servers"),
   connect: (server: string) => invoke<{ client_id: string; server: any }>("rex_connect", { server }),
   call: <T = any>(server: string, method: string, payload: unknown = null) =>
-    invoke<T>("rex_call", { server, method, payload }),
+    invoke<T>("rex_call", { server, method, payload }).then((r) => {
+      for (const f of callWatchers) f(server, method, payload, r);
+      return r;
+    }),
   attach: (server: string, sessionId: string) =>
     invoke<{ client_id: string; view: View }>("rex_attach", { server, sessionId }),
   detach: (server: string, sessionId: string) => invoke("rex_detach", { server, sessionId }),

@@ -11,12 +11,14 @@
   import StatusDot from "$lib/ui/StatusDot.svelte";
   import EmptyState from "$lib/ui/EmptyState.svelte";
   import Button from "$lib/ui/Button.svelte";
+  import Dialog from "$lib/ui/Dialog.svelte";
   import { notify } from "$lib/notify.svelte";
-  import { settings, settingsReady, rememberSession, openSettings, setSetting } from "$lib/settings.svelte";
+  import { settings, defaults, settingsReady, rememberSession, openSettings, setSetting } from "$lib/settings.svelte";
   import { uiScenario } from "$lib/ui/autotest-ui";
   import { rex, leaves, SHELL, type ServerInfo, type Session, type View, type Win, type WslDistro } from "$lib/rex";
   import { status as progs, notify as notifyProg, updateTray } from "$lib/status.svelte";
   import ProgDot from "$lib/StatusDot.svelte";
+  import { tabOrigin } from "$lib/tabOrigin.svelte";
   import EditableLabel from "$lib/EditableLabel.svelte";
   import PaneHeader from "$lib/PaneHeader.svelte";
   import MruSwitcher, { type Place } from "$lib/MruSwitcher.svelte";
@@ -37,18 +39,41 @@
   import OwnerBadge from "$lib/OwnerBadge.svelte";
   import ThemeSync from "$lib/ThemeSync.svelte";
   import { clipboardEvent } from "$lib/termclip";
-  import { procs, isDefaultBlockLabel, isDefaultWindowLabel } from "$lib/procinfo.svelte";
+  import { procs, isDefaultBlockLabel, isDefaultWindowLabel, windowTitle } from "$lib/procinfo.svelte";
   import { clients } from "$lib/clients.svelte";
   import { autotestE } from "$lib/autotestE";
   let dashOpen = $state(false);
+  // Agent inbox, search over every terminal, jump by name.
+  import SearchAll from "$lib/SearchAll.svelte";
+  import JumpTo from "$lib/JumpTo.svelte";
+  import ShortcutHints from "$lib/ShortcutHints.svelte";
+  import Splitter from "$lib/ui/Splitter.svelte";
+  import KeyBar from "$lib/KeyBar.svelte";
+  import { prs } from "$lib/pr.svelte";
+  import { autotestI } from "$lib/autotestI";
+  import { autotestT } from "$lib/autotestT";
+  import { autotestW } from "$lib/autotestW";
+  import { autotestPR, autotestPRProbe, autotestPRShot, autotestPRWsl } from "$lib/autotestPR";
+  /** The agent dashboard's tab; Ctrl+Shift+A opens it on "attention" (Needs you). */
+  let dashFilter = $state<"all" | "attention" | "active" | "usage">("all");
+  const openNeedsYou = () => ((dashFilter = "attention"), (dashOpen = true));
+  let searchAllOpen = $state(false);
+  let jumpOpen = $state(false);
   let inAutotest = $state(false);
   // Templates, remote files, port discovery, pane drawer (src/lib/g).
   import SidePanel, { type SideTab } from "$lib/g/SidePanel.svelte";
+  import PrView from "$lib/PrView.svelte";
+  import { autofix } from "$lib/autofix.svelte";
   import TemplatesDialog from "$lib/g/TemplatesDialog.svelte";
   import { gActions, runAutotestG } from "$lib/g/page";
   import { startPortWatch } from "$lib/g/ports.svelte";
   import { park } from "$lib/g/drawer";
   let side = $state<SideTab | null>(null);
+  let panelRemembered = false;
+  $effect(() => {
+    const s = side ?? "";
+    if (panelRemembered && settings["layout.panel"] !== s) untrack(() => setSetting("layout.panel", s));
+  });
   import Menu, { type MenuItem } from "$lib/ui/Menu.svelte";
   import WindowControls from "$lib/ui/WindowControls.svelte";
   let moreOpen = $state(false);
@@ -89,20 +114,29 @@
   import ServerMeter from "$lib/usage/ServerMeter.svelte";
   import AccountMeter from "$lib/usage/AccountMeter.svelte";
   import { agent } from "$lib/agent.svelte";
+  import { restore } from "$lib/restore.svelte";
   import PaneUsage from "$lib/usage/PaneUsage.svelte";
   import { resources, usageCapable } from "$lib/usage/resources.svelte";
   import { claude } from "$lib/usage/claude.svelte";
   import { autotestU } from "$lib/usage/autotest-u";
   // Projects: one folder = one session (src/lib/projects).
   import OpenProject from "$lib/projects/OpenProject.svelte";
+  import WorktreeDialog, { type WtInfo, type WtMade } from "$lib/projects/WorktreeDialog.svelte";
   import ProjectsSidebar from "$lib/projects/ProjectsSidebar.svelte";
-  import { projects, loadProjects, saveProjects, ensureHost, hostSession, projectOf, type Project, type ProjectHost } from "$lib/projects/registry.svelte";
+  import { showFiles } from "$lib/g/filesNav.svelte";
+  import { projects, loadProjects, saveProjects, ensureHost, hostCurrent, nextLabel, projectOf, worktreeOf, type Project, type ProjectHost, type ProjectWorktree } from "$lib/projects/registry.svelte";
   import { baseName, isInside, linuxToLocal, shellOptionsAt, wslFromUnc } from "$lib/projects/paths";
   import { loadFolders } from "$lib/projects/folders.svelte";
   import { captureProjectLayout, openProjectLayout } from "$lib/projects/layout";
   import Segmented from "$lib/ui/Segmented.svelte";
   import { shortcut } from "$lib/shortcuts";
   import { autotestP } from "$lib/autotestP";
+  import { autotestPG } from "$lib/autotestPG";
+  import { autotestWT } from "$lib/autotestWT";
+  import { autotestFocus } from "$lib/autotestFocus";
+  import { autotestD } from "$lib/autotestD";
+  import { autotestL } from "$lib/autotestL";
+  import { autotestV } from "$lib/autotestV";
   let clientRequests = $state<ClientRequests>();
   let multiRun = $state<MultiRun>();
   const nav = new FocusNav({
@@ -140,6 +174,13 @@
   let view = $state<View | null>(null);
   // Switching tab or session closes any open menu or flyout.
   const switchKey = $derived(`${current?.server}|${current?.session_id}|${view?.active_window_id}`);
+  // A PR open large over the tab's panes belongs to that tab: another tab or session closes it.
+  $effect(() => {
+    void switchKey;
+    untrack(() => {
+      if (prs.view) prs.view = null;
+    });
+  });
   $effect(() => {
     switchKey;
     untrack(closePopovers);
@@ -163,8 +204,29 @@
   let renaming = $state<string | null>(null);
   let trayReport = $state<unknown>(null);
   let lastCloser = "local";
-  const sessionLabel = (server: string, sid: string) =>
-    sessions[server]?.find((s) => s.session_id === sid)?.label ?? sid.slice(-6);
+  const sessionLabel = (server: string, sid: string) => {
+    const l = sessions[server]?.find((s) => s.session_id === sid)?.label;
+    return (l && settings["titles.sessionFromAgent"] && agentSessionTitle(server, sid, l)) || l || sid.slice(-6);
+  };
+  /** Setting titles.sessionFromAgent: a session still called what the server named it
+   * (two words, such as quiet-meadow, not a project's folder) shows its first agent's title. */
+  function agentSessionTitle(server: string, sid: string, label: string): string | null {
+    if (!/^[a-z]+-[a-z]+$/.test(label)) return null;
+    const base = (p: string) => p.split(/[\\/]/).filter(Boolean).pop() ?? "";
+    if (projects.list.some((p) => p.name === label || p.hosts.some((h) => base(h.path) === label || label.startsWith(`${base(h.path)}-`)))) return null;
+    const blocks = progs.entries().filter((e) => e.server === server && e.session === sid);
+    for (const e of blocks) {
+      procs.ensure(server, sid, e.block);
+      const t = procs.programTitle(server, sid, e.block);
+      if (t) return t;
+    }
+    if (current?.server === server && current.session_id === sid)
+      for (const b of (view?.windows ?? []).flatMap((w) => w.layers.flatMap((x) => x.blocks ?? []))) {
+        const t = procs.programTitle(server, sid, b.block_id);
+        if (t) return t;
+      }
+    return null;
+  }
   const viewBlock = (block: string) =>
     view?.windows?.flatMap((w) => w.layers.flatMap((l) => l.blocks ?? [])).find((b) => b.block_id === block);
   /** The user's label, else "program — cwd", else the server's default label. */
@@ -173,11 +235,7 @@
     if (b?.label && !isDefaultBlockLabel(b)) return b.label;
     return (current && procs.title(current.server, current.session_id, block)) || b?.label || block.slice(-6);
   };
-  const tabTitle = (w: Win) => {
-    if (!isDefaultWindowLabel(w)) return w.label!;
-    const b = w.focused_block_id ?? blocksOf(w)[0];
-    return b ? blockLabel(b) : w.label || "Window";
-  };
+  const tabTitle = (w: Win) => (current ? windowTitle(current.server, current.session_id, w, "Window") : w.label || "Window");
   const isRoot = (block: string) => !!current && procs.isRoot(current.server, current.session_id, block);
   const owners = $derived(
     Object.fromEntries(
@@ -194,6 +252,74 @@
     await jumpTo(server, { session_id });
     await rex.call(server, "session.focus_block", { session_id, block_id }).catch((e) => (status = `Focus: ${e}`));
   }
+  /** A pane's name anywhere: its label here, else its program and folder, else the end of its ID. */
+  const anyBlockLabel = (server: string, sid: string, block: string) =>
+    current?.server === server && current.session_id === sid
+      ? blockLabel(block)
+      : (procs.title(server, sid, block) ?? progs.labels[`${server}|${sid}|${block}`] ?? block.slice(-6));
+  /** A search-all result: show the pane, then find the text in it. */
+  async function findInPane(server: string, session_id: string, block_id: string, query: string) {
+    await goToBlock(server, session_id, block_id);
+    for (let i = 0; i < 40 && !panes[block_id]; i++) await new Promise((r) => setTimeout(r, 50));
+    const p = panes[block_id];
+    if (!p) return;
+    p.openSearch();
+    await tick();
+    // A pane just shown is still loading its scrollback: look again until it has the text.
+    for (let i = 0; i < 15; i++) {
+      p.search()?.setQuery(query);
+      await new Promise((r) => setTimeout(r, 200));
+      if (((p.search()?.results() as { count?: number } | null)?.count ?? 0) > 0) break;
+    }
+  }
+  /** Last element typed in (a pane, or a box in a dialog), to put focus back there. */
+  let lastTyping: HTMLElement | null = null;
+  function restoreFocus() {
+    const a = document.activeElement as HTMLElement | null;
+    if (a && a !== document.body && a.isConnected) return;
+    if (lastTyping?.isConnected && lastTyping.offsetParent !== null) return lastTyping.focus();
+    // A dialog that is open keeps focus inside it.
+    const dlg = document.querySelector<HTMLElement>('[role="dialog"]');
+    if (dlg) return dlg.focus();
+    focusedPane()?.focus();
+  }
+  function watchWindowFocus() {
+    const typing = (e: FocusEvent) => {
+      const el = e.target as HTMLElement;
+      if (el.matches?.("textarea, input, [contenteditable=true], .cm-content")) lastTyping = el;
+    };
+    const onFocus = () => setTimeout(restoreFocus, 0);
+    const onVis = () => document.visibilityState === "visible" && setTimeout(restoreFocus, 0);
+    // Focus that drops to nothing without the user doing anything (the box typed in was
+    // re-rendered away, say) goes back to where they were typing. A click or key of theirs
+    // just before leaves it alone: they moved it.
+    let userAt = 0;
+    const user = () => (userAt = performance.now());
+    const dropped = (e: FocusEvent) => {
+      if (e.relatedTarget) return;
+      setTimeout(() => {
+        if (performance.now() - userAt < 400) return;
+        const a = document.activeElement;
+        if (!a || a === document.body) restoreFocus();
+      }, 0);
+    };
+    document.addEventListener("focusin", typing, true);
+    document.addEventListener("focusout", dropped, true);
+    document.addEventListener("pointerdown", user, true);
+    document.addEventListener("keydown", (e) => e.isTrusted && user(), true);
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onVis);
+    const un = listen("rex-window-focused", onFocus);
+    return () => {
+      document.removeEventListener("focusout", dropped, true);
+      document.removeEventListener("pointerdown", user, true);
+      document.removeEventListener("focusin", typing, true);
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onVis);
+      un.then((f) => f());
+    };
+  }
+  (window as any).__rexFocus = { restore: restoreFocus, last: () => lastTyping };
   const describe = (server: string, sid: string, block: string) => ({
     session: sessionLabel(server, sid),
     block:
@@ -207,7 +333,19 @@
     notifyProg(st.state === "waiting" ? "Waiting for input" : "Program failed", `${what} (${d.session})${st.detail ? ` — ${st.detail}` : ""}`);
   };
   startPortWatch({ describe, kindOf: (id) => servers.find((s) => s.id === id)?.kind ?? "" });
-  const parkPane = (block: string) => current && park(current.server, current.session_id, block).catch((e) => (status = `Park: ${e}`));
+  /** Park a pane in the drawer (a tab whose last pane it is closes, so the tab goes whole) and show the drawer. */
+  const parkPane = (block: string) =>
+    current &&
+    park(current.server, current.session_id, block).then(
+      () => notify("Parked in the Drawer (right panel): it keeps running until you bring it back or close it", "info"),
+      (e) => (status = `Park: ${e}`),
+    );
+  /** Park every pane of a tab. */
+  async function parkTab(w: Win) {
+    if (!current) return;
+    for (const b of blocksOf(w).filter((x) => terminalBlocks.has(x))) await park(current.server, current.session_id, b).catch((e) => (status = `Park: ${e}`));
+    notify("Tab parked in the Drawer (right panel): it keeps running until you bring it back or close it", "info");
+  }
   $effect(() => {
     void JSON.stringify(progs.blocks);
     void JSON.stringify(sessions);
@@ -264,11 +402,11 @@
       : [],
   );
   const otherWindows = $derived(
-    (view?.windows ?? []).filter((w) => w.window_id !== activeWindow?.window_id).map((w) => ({ id: w.window_id, label: w.label || "Window" })),
+    (view?.windows ?? []).filter((w) => w.window_id !== activeWindow?.window_id).map((w) => ({ id: w.window_id, label: tabTitle(w) })),
   );
   const allPanes = $derived(
     (view?.windows ?? []).flatMap((w) =>
-      blocksOf(w).map((b) => ({ id: b, label: (w.window_id === activeWindow?.window_id ? "" : `${w.label || "Window"} › `) + blockLabel(b) })),
+      blocksOf(w).map((b) => ({ id: b, label: (w.window_id === activeWindow?.window_id ? "" : `${tabTitle(w)} › `) + blockLabel(b) })),
     ),
   );
 
@@ -501,6 +639,7 @@
       notify(`Couldn't end the session: ${e}`, "error", { key: "end-session" });
     }
     await refreshSessions(c.server);
+    await afterWorktreeSession(c.server, c.session_id);
   }
 
   /** Block ids in the current session, to find the one a WSL tab or split adds. */
@@ -571,6 +710,46 @@
     if (view && view.active_window_id !== w.window_id) view.active_window_id = w.window_id;
     return act("session.focus_window", { window_id: w.window_id });
   };
+  /** Tab number `i` as shown (negative: from the end), or one step from the active one (wrapping). */
+  function tabBy(how: { step: number } | { index: number }) {
+    const ws = view?.windows ?? [];
+    if (!ws.length) return;
+    const at = ws.findIndex((w) => w.window_id === activeWindow?.window_id);
+    const i = "step" in how ? (Math.max(0, at) + how.step + ws.length) % ws.length : how.index < 0 ? ws.length + how.index : how.index;
+    if (ws[i] && ws[i].window_id !== activeWindow?.window_id) focusTab(ws[i]);
+  }
+  /** Move a tab one place left or right (session.move_window: before a window, or to the end). */
+  function moveTab(w: Win, by: -1 | 1) {
+    const ws = view?.windows ?? [];
+    const i = ws.findIndex((x) => x.window_id === w.window_id);
+    const j = i + by;
+    if (i < 0 || j < 0 || j >= ws.length) return;
+    const before = by < 0 ? ws[j].window_id : ws[j + 1]?.window_id;
+    return act("session.move_window", { window_id: w.window_id, ...(before ? { before_window_id: before } : {}) });
+  }
+  /** A new tab in the folder of this tab's focused pane. */
+  function duplicateTab(w: Win) {
+    const b = w.focused_block_id ?? blocksOf(w)[0];
+    const i = current && b ? procs.get(current.server, current.session_id, b) : undefined;
+    const dir = (i?.pwd && i.fg && i.pwd.pid === i.fg.pid ? i.pwd.path : undefined) ?? i?.fg?.cwd ?? i?.child?.cwd;
+    return newTab(dir ? shellOptionsAt(dir) : {});
+  }
+  /** Close every other tab, or only those to the right (undoable, one by one). */
+  async function closeOthers(w: Win, rightOnly = false) {
+    const ws = view?.windows ?? [];
+    const i = ws.findIndex((x) => x.window_id === w.window_id);
+    for (const x of ws.filter((_, k) => (rightOnly ? k > i : k !== i))) await act("session.close_window", { window_id: x.window_id, undoable: true });
+  }
+  // Per session: the tab strip shows the tabs agents opened (otherwise only a chip and the active one).
+  let agentStripOpen = $state<Record<string, boolean>>({});
+  let tabCtx = $state<string | null>(null);
+  /** A session's pull request (its panes' branch on GitHub, or what Claude Code linked). */
+  /** A tab's panes, its focused one first (for its pull requests). */
+  const tabBlocksOf = (w: Win | null | undefined) => {
+    if (!w) return [];
+    const bs = blocksOf(w);
+    return w.focused_block_id && bs.includes(w.focused_block_id) ? [w.focused_block_id, ...bs.filter((b) => b !== w.focused_block_id)] : bs;
+  };
   const focusPane = (block_id: string) => {
     if (activeWindow?.focused_block_id !== block_id) act("session.focus_block", { block_id });
   };
@@ -622,7 +801,8 @@
     return dir ? { ...shellOptionsAt(dir), ...options } : options;
   }
   /** Open a project folder: focus its session, or create one named after the folder that starts there (with the project's saved layout, if any). */
-  async function openProject(server: string, path: string, into?: Project): Promise<string | undefined> {
+  /** `at`: make the new session in another folder of the project (a worktree), with this label. */
+  async function openProject(server: string, path: string, into?: Project, fresh = false, at?: { dir: string; label: string; wt?: Omit<ProjectWorktree, "session_id"> }): Promise<string | undefined> {
     await loadProjects();
     // As the server takes it: on This PC a Linux path is a WSL folder, on WSL C:\x is /mnt/c/x.
     try {
@@ -635,17 +815,19 @@
     try {
       await refreshSessions(server);
       await loadFolders(server, servers.find((s) => s.id === server)?.kind ?? "", sessions[server] ?? []);
-      let s = hostSession(host, sessions[server] ?? []);
+      // The session used last in the folder; resh: one more, named <folder>-2, -3, …
+      let s = fresh ? undefined : hostCurrent(host, sessions[server] ?? []);
       if (!s) {
-        const label = baseName(host.path);
-        const unc = wslFromUnc(host.path);
+        const label = at?.label ?? (fresh && hostCurrent(host, sessions[server] ?? []) ? nextLabel(host, sessions[server] ?? []) : baseName(host.path));
+        const dir = at?.dir ?? host.path;
+        const unc = wslFromUnc(dir);
         let sid: string;
         if (project.layout) {
-          const r = await openProjectLayout(server, host.path, project.layout, label);
+          const r = await openProjectLayout(server, dir, project.layout, label);
           sid = r.session_id;
           if (unc) for (const b of r.blocks) wsl.byBlock[b] = unc.distro;
         } else {
-          const { wslDistro: _, ...opts } = shellOptionsAt(host.path) as Record<string, unknown> & { wslDistro?: string };
+          const { wslDistro: _, ...opts } = shellOptionsAt(dir) as Record<string, unknown> & { wslDistro?: string };
           const r = await rex.call(server, "session.create", { label, initial_windows: [{ layout: shellBlock(opts) }] });
           sid = r.session_id;
           if (unc) for (const w of r.initial_windows ?? []) for (const b of w.block_ids ?? []) wsl.byBlock[b] = unc.distro;
@@ -653,7 +835,10 @@
         await refreshSessions(server);
         s = sessions[server]?.find((x) => x.session_id === sid) ?? { session_id: sid, label };
       }
-      host.session_id = s.session_id;
+      if (!host.session_id || !(sessions[server] ?? []).some((x) => x.session_id === host.session_id)) host.session_id = s.session_id;
+      else if (host.session_id !== s.session_id && !(host.sessions ?? []).includes(s.session_id)) host.sessions = [...(host.sessions ?? []).filter((id) => (sessions[server] ?? []).some((x) => x.session_id === id)), s.session_id];
+      host.lastSession = s.session_id;
+      if (at?.wt) host.worktrees = [...(host.worktrees ?? []).filter((w) => (sessions[server] ?? []).some((x) => x.session_id === w.session_id)), { ...at.wt, session_id: s.session_id }];
       project.lastOpened = Date.now();
       await saveProjects();
       await openSession(server, s);
@@ -664,6 +849,71 @@
     }
   }
   const openProjectHost = (_p: Project, h: ProjectHost) => openProject(h.server, h.path);
+
+  // ---- New session in a worktree of its own ("+" on a project; setting projects.worktree).
+  let wtDlg = $state<WorktreeDialog>();
+  let wtOpen = $state(false);
+  let wtFor: { p: Project; h: ProjectHost } | null = null;
+  async function newProjectSession(p: Project, h: ProjectHost, mode: "auto" | "main" | "worktree" = "auto") {
+    const want = mode === "worktree" || (mode === "auto" && settings["projects.worktree"]);
+    if (!want) return openProject(h.server, h.path, p, true);
+    const info = await invoke<WtInfo>("rex_worktree_info", { server: h.server, path: h.path }).catch(() => ({ repo: false }) as WtInfo);
+    if (!info.repo) {
+      if (mode === "worktree") notify(`${p.name} isn't a git repository: a new session in its folder`, "info");
+      return openProject(h.server, h.path, p, true);
+    }
+    wtFor = { p, h };
+    await wtDlg?.show(h.server, h.path, p.name, info);
+  }
+  async function worktreeMade(w: WtMade) {
+    const f = wtFor;
+    if (!f) return;
+    await openProject(f.h.server, f.h.path, f.p, true, { dir: w.path, label: `${baseName(f.h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } });
+    notify(w.note ?? `Session in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success");
+  }
+  /** After a worktree session ends: offer to remove the worktree only when nothing would be lost. */
+  let wtGone = $state<{ server: string; session: string; host: ProjectHost; wt: ProjectWorktree } | null>(null);
+  let wtGoneOpen = $state(false);
+  async function afterWorktreeSession(server: string, session_id: string) {
+    const f = worktreeOf(server, session_id);
+    if (!f) return;
+    const st = await invoke<{ exists: boolean; dirty?: boolean; ahead?: number | null; safe: boolean }>("rex_worktree_state", { server, path: f.wt.path, branch: f.wt.branch }).catch(() => null);
+    if (!st?.exists) return forgetWorktree(f.host, session_id);
+    if (st.safe) {
+      wtGone = { server, session: session_id, host: f.host, wt: f.wt };
+      wtGoneOpen = true;
+    } else
+      notify(`Kept worktree ${f.wt.name} (${f.wt.branch}): ${st.dirty ? "it has uncommitted changes" : `${st.ahead ?? "some"} commit${st.ahead === 1 ? "" : "s"} not merged`}`, "info", { key: "wt-kept" });
+  }
+  function forgetWorktree(host: ProjectHost, session_id: string) {
+    host.worktrees = (host.worktrees ?? []).filter((w) => w.session_id !== session_id);
+    saveProjects().catch(() => {});
+  }
+  async function removeWorktree() {
+    const g = wtGone;
+    wtGoneOpen = false;
+    wtGone = null;
+    if (!g) return;
+    try {
+      const r = await invoke<{ branch_removed: boolean }>("rex_worktree_remove", { server: g.server, path: g.wt.path, branch: g.wt.branch });
+      forgetWorktree(g.host, g.session);
+      notify(`Removed worktree ${g.wt.name}${r.branch_removed ? ` and branch ${g.wt.branch}` : ""}`, "success");
+    } catch (e) {
+      notify(`${e}`, "error", { key: "wt-remove" });
+    }
+  }
+  // The session on screen is its project's "last used": a click on the project comes back to it.
+  let lastSaveTimer: ReturnType<typeof setTimeout> | undefined;
+  $effect(() => {
+    const c = current;
+    if (!c) return;
+    const found = untrack(() => projectOf(c.server, c.session_id, sessions[c.server] ?? []));
+    if (!found || found.host.lastSession === c.session_id) return;
+    found.host.lastSession = c.session_id;
+    clearTimeout(lastSaveTimer);
+    lastSaveTimer = setTimeout(() => saveProjects().catch(() => {}), 1500);
+  });
+  /** A project's changes: its session, with the Files panel listing what changed in its repository. */
   /** Save the open session's tabs and splits as its project's layout, used when the session is created again. */
   async function saveProjectLayout() {
     const ph = projectHere;
@@ -687,6 +937,9 @@
     const a: ClientAction[] = [
       { name: "session.new", title: "New Session", category: "Session", run: () => srv && newSession(srv) },
       { name: "project.open", title: "Open Project…", category: "Project", keywords: "folder repository git recent", run: () => showOpenProject() },
+      ...Object.keys(restore.pending)
+        .filter((id) => restore.pending[id]?.length)
+        .map((id) => ({ name: `session.restore.${id}`, title: `Sessions: Restore Tabs from Before the Restart (${serverLabel(id)})`, category: "Session", keywords: "reboot recover resume", run: () => restore.restore(id) })),
       sidebarView === "projects"
         ? { name: "sidebar.servers", title: "Sidebar: Show Sessions by Server", category: "View", keywords: "projects", run: () => setSetting("sidebar.view", "servers") }
         : { name: "sidebar.projects", title: "Sidebar: Show Projects", category: "View", keywords: "servers folders", run: () => setSetting("sidebar.view", "projects") },
@@ -697,18 +950,32 @@
           ]
         : []),
       { name: "agents.show", title: "Show Agent Dashboard", category: "View", keywords: "ai programs status waiting failed working", run: () => (dashOpen = true) },
+      { name: "agents.needs_you", title: "Agents: Needs You", category: "View", keys: settings["keys.inbox"], keywords: "inbox reply waiting answer yes claude", run: openNeedsYou },
+      { name: "search.all", title: "Search All Terminals…", category: "View", keys: settings["keys.searchAll"], keywords: "find grep scrollback every server", run: () => (searchAllOpen = true) },
+      { name: "jump.to", title: "Jump to…", category: "View", keys: settings["keys.jump"], keywords: "switch go session tab pane name", run: () => (jumpOpen = true) },
       { name: "resume.show", title: "Show Program Resume", category: "Server", keywords: "restart trust rules", run: () => (resumeFor = servers.find((s) => s.id === srv) ?? null) },
-      ...gActions({ server: srv, current, focused: activeWindow?.focused_block_id ?? null, side: (t) => (side = t), templates: () => (templatesOpen = true), park: parkPane, opened: openCreated }),
+      ...gActions({ server: srv, current, focused: activeWindow?.focused_block_id ?? null, side: (t) => (side = t), templates: () => (templatesOpen = true), park: parkPane, parkKeys: settings["keys.park"], opened: openCreated }),
       ...featureFActions(),
     ];
     if (!current) return a;
     a.push(
       { name: "session.end", title: "End Session", category: "Session", run: endSession },
-      { name: "window.new", title: "New Tab", category: "Tab", run: () => newTab() },
+      { name: "window.new", title: "New Tab", category: "Tab", keys: settings["keys.newTab"], run: () => newTab() },
       ...distros.filter(() => current?.server === "local").map((d) => ({ name: "window.new", title: `New Tab: WSL ${d.name}`, category: "Tab", args: { wsl: d.name }, run: () => newTab(wslShell(d.name)) })),
-      { name: "window.close", title: "Close Tab", category: "Tab", run: () => activeWindow && closeTab(activeWindow) },
-      { name: "window.next", title: "Next Tab", category: "Tab", run: () => act("session.focus_next_window", {}) },
-      { name: "window.previous", title: "Previous Tab", category: "Tab", run: () => act("session.focus_previous_window", {}) },
+      { name: "window.close", title: "Close Tab", category: "Tab", keys: settings["keys.closeTab"], run: () => activeWindow && closeTab(activeWindow) },
+      // Renamed by hand: back to the program's title (or "program — folder"). An empty label is the server's default.
+      { name: "window.auto_name", title: "Tab: Automatic Name", category: "Tab", keywords: "rename reset title claude", run: () => activeWindow && act("session.set_window_label", { window_id: activeWindow.window_id, label: "" }) },
+      { name: "pane.keybar", title: "Show or Hide the Key Bar", category: "Pane", keywords: "buttons mouse enter send escape arrows claude answer", run: () => setSetting("keybar.show", !settings["keybar.show"]) },
+      { name: "pane.auto_name", title: "Pane: Automatic Name", category: "Pane", keywords: "rename reset title claude", run: () => activeWindow?.focused_block_id && act("session.set_block_label", { block_id: activeWindow.focused_block_id, label: "" }) },
+      { name: "window.next", title: "Next Tab", category: "Tab", keys: settings["tabs.ctrlTab"] === "recent" && settings["keys.nextTab"] === "Ctrl+Tab" ? "Ctrl+PageDown" : settings["keys.nextTab"], keywords: "switch", run: () => tabBy({ step: 1 }) },
+      { name: "window.previous", title: "Previous Tab", category: "Tab", keys: settings["tabs.ctrlTab"] === "recent" && settings["keys.prevTab"] === "Ctrl+Shift+Tab" ? "Ctrl+PageUp" : settings["keys.prevTab"], keywords: "switch", run: () => tabBy({ step: -1 }) },
+      { name: "window.duplicate", title: "Duplicate Tab", category: "Tab", keys: settings["keys.duplicateTab"], keywords: "copy same folder", run: () => activeWindow && duplicateTab(activeWindow) },
+      { name: "window.rename", title: "Rename Tab", category: "Tab", keys: settings["keys.renameTab"], run: () => activeWindow && (renaming = activeWindow.window_id) },
+      { name: "window.move_left", title: "Move Tab Left", category: "Tab", keys: settings["keys.moveTabLeft"], keywords: "reorder", run: () => activeWindow && moveTab(activeWindow, -1) },
+      { name: "window.move_right", title: "Move Tab Right", category: "Tab", keys: settings["keys.moveTabRight"], keywords: "reorder", run: () => activeWindow && moveTab(activeWindow, 1) },
+      { name: "window.close_others", title: "Close Other Tabs", category: "Tab", run: () => activeWindow && closeOthers(activeWindow) },
+      { name: "window.close_right", title: "Close Tabs to the Right", category: "Tab", run: () => activeWindow && closeOthers(activeWindow, true) },
+      { name: "client.undo_close", title: "Reopen Closed Tab, Pane or Session", category: "Tab", keys: "Ctrl+Shift+T", keywords: "undo restore", run: undoClose },
       { name: "pane.split", title: "Split Right", category: "Pane", args: { direction: "right" }, run: () => split("horizontal") },
       { name: "pane.split", title: "Split Down", category: "Pane", args: { direction: "down" }, run: () => split("vertical") },
       ...(current?.server === "local"
@@ -771,6 +1038,10 @@
     await refreshServers();
     if (p.status === "connected") {
       await refreshSessions(p.server);
+      const srvInfo = servers.find((x) => x.id === p.server);
+      // Tabs lost in a restart of the server: offer them back. (Self-tests check it themselves.)
+      if (!inAutotest) restore.check(p.server).catch(() => {});
+      if (srvInfo) agent.revive(srvInfo, (sessions[p.server] ?? []).map((s) => s.session_id), clientIds[p.server]);
       if (p.resumed === false) progs.loadServer(p.server, (sessions[p.server] ?? []).map((s) => s.session_id));
       if (p.resumed === false && current?.server === p.server) {
         // The server forgot us: attach again and reopen every pane.
@@ -787,9 +1058,15 @@
   }
 
   // Keep keyboard focus on the focused block's pane.
+  // Only when the focused pane itself changes (another pane, tab or session): every update of
+  // the view (a title, a status) ran this and took focus from a text box the user typed in.
+  let focusedKey = "";
   $effect(() => {
     const f = activeWindow?.focused_block_id;
-    if (f) tick().then(() => panes[f]?.focus());
+    const key = `${current?.server}|${current?.session_id}|${activeWindow?.window_id}|${f}`;
+    if (!f || key === focusedKey) return;
+    focusedKey = key;
+    tick().then(() => panes[f]?.focus());
   });
 
   // REX4W_AUTOTEST=<name>: scripted checks, see docs/TESTING.md.
@@ -832,12 +1109,98 @@
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
     }
-    if (name.startsWith("p-")) {
-      await autotestP(name, report, {
+    if (name.startsWith("p-") || name === "pg-all") {
+      await (name === "pg-all" ? autotestPG : autotestP)(name, report, {
         openProject, newTab: () => newTab(), split, act, sleep, refreshSessions, openSession,
         current: () => current, view: () => view, activeWindow: () => activeWindow, sessions: () => sessions,
         dialog: () => openProjectDlg!, saveLayout: saveProjectLayout, projectHere: () => projectHere,
       }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "focus-all" || name.startsWith("focus-all:")) {
+      await autotestFocus(name, report, { openSession, refreshSessions, current: () => current, activeWindow: () => activeWindow, sessions: () => sessions, side: (t) => (side = t), sleep }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "wt-all") {
+      await autotestWT(name, report, { openProject: (s, p) => openProject(s, p), endSession: (x, ask) => endSession(x, ask), refreshSessions, current: () => current, sessions: () => sessions }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "fe-all") {
+      await autotestV(name, report, { openProject, sleep, setSide: async (t) => ((side = t), await tick()) }).catch((e) => (report.error = ``));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "pr-shot" || name.startsWith("pr-shot:")) {
+      await autotestPRShot(name, report, { newSession, sleep, current: () => current, activeWindow: () => activeWindow, side: (t: SideTab | null) => (side = t) }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify({ ...report, name: "pr-shot" })) });
+      return;
+    }
+    if (name === "pr-wsl") {
+      await autotestPRWsl(name, report, { newSession, sleep, current: () => current, activeWindow: () => activeWindow, side: (t: SideTab | null) => (side = t) }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "pr-probe") {
+      await autotestPRProbe(report, sleep, () => servers as any).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "pr-all") {
+      await autotestPR(name, report, { newSession, sleep, current: () => current, activeWindow: () => activeWindow, side: (t: SideTab | null) => (side = t) }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "ws-1" || name === "ws-2") {
+      let made = "";
+      await autotestW(name, report, {
+        sleep,
+        openPanel: async () => {
+          await newSession("local", "rex4w-test-w");
+          made = current?.session_id ?? "";
+          for (let i = 0; i < 50 && !view; i++) await sleep(100);
+          side = "files";
+          await tick();
+        },
+        done: async () => {
+          side = null;
+          if (made) await rex.call("local", "session.destroy", { session_id: made }).catch(() => {});
+        },
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "t-all") {
+      await autotestT(name, report, {
+        newSession, refreshSessions, sleep, act, current: () => current, activeWindow: () => activeWindow, view: () => view,
+        tabTitle, blockLabel, sessionLabel, paletteActions: () => clientActions.map((a) => a.name),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "i-all") {
+      await autotestI(name, report, {
+        newSession, refreshSessions, sleep, act, current: () => current, activeWindow: () => activeWindow, view: () => view, panes: () => panes,
+        open: async (what: "inbox" | "search" | "jump") => {
+          if (what === "inbox") openNeedsYou();
+          if (what === "search") searchAllOpen = true;
+          if (what === "jump") jumpOpen = true;
+          await tick();
+        },
+        isOpen: () => ({ inbox: dashOpen && dashFilter === "attention", search: searchAllOpen, jump: jumpOpen }),
+        close: () => ((dashOpen = false), (searchAllOpen = false), (jumpOpen = false)),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name.startsWith("gd-")) {
+      await autotestD(name, report, {
+        openProject, sleep, current: () => current, sessions: () => sessions,
+        setSide: async (t) => ((side = t), await tick()),
+        openChanges: async (server, path) => (showFiles({ server, path, changes: true }), (side = "files"), await tick()),
+      }).catch((e) => (report.error = ``));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
     }
@@ -930,6 +1293,12 @@
       return;
     }
     await newSession("local", "rex4windows-autotest");
+    if (name === "lk-all") {
+      await autotestL(name, report, { block: () => activeWindow?.focused_block_id, sleep }).catch((e) => (report.error = ``));
+      await rex.call("local", "session.destroy", { session_id: current?.session_id }).catch(() => {});
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
     if (name === "wsl") {
       await sleep(1500);
       await newTab(wslShell(distros[0]?.name ?? "Debian"));
@@ -996,6 +1365,38 @@
   }
 
   onMount(() => {
+    // PRs AutoFix was left watching: keep watching.
+    if (Object.values(autofix.watches).some((w) => !w.off)) autofix.start();
+    // A new tab in a folder that then gets something typed (the PR list's "Check out in a new tab").
+    const onNewTab = async (e: Event) => {
+      const { server, dir, type } = (e as CustomEvent<{ server: string; dir: string; type: string }>).detail;
+      const s = current;
+      if (!s || s.server !== server) return;
+      const before = blockIds();
+      await newTab(shellOptionsAt(dir));
+      for (let i = 0; i < 80 && current === s; i++) {
+        const added = [...blockIds()].filter((b) => !before.has(b));
+        if (added.length) {
+          await new Promise((ok) => setTimeout(ok, 1500));
+          await rex.call(server, "com.superlogical.terminal.write", { session_id: s.session_id, block_id: added[0], args: { data: type } }).catch(() => {});
+          return;
+        }
+        await new Promise((ok) => setTimeout(ok, 100));
+      }
+    };
+    window.addEventListener("rex-new-tab", onNewTab);
+    // What every session looks like, for restoring its tabs after a restart.
+    const snapTimer = setInterval(() => {
+      if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.snapshot(s.id).catch(() => {});
+    }, 60_000);
+    // Tabs closed since (by anything): out of the snapshot within seconds.
+    const pruneTimer = setInterval(() => {
+      if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.prune(s.id).catch(() => {});
+    }, 10_000);
+    // Agent forwards that ended (ssh dropped) come back.
+    const agentTimer = setInterval(() => {
+      for (const s of servers) if (s.status === "connected") agent.revive(s, (sessions[s.id] ?? []).map((x) => x.session_id), clientIds[s.id]);
+    }, 120_000);
     const un = [
       listen<{ server: string; event: any }>("rex-event", (e) => onEvent(e.payload.server, e.payload.event)),
       listen<any>("rex-server-status", (e) => onServerStatus(e.payload)),
@@ -1010,6 +1411,7 @@
       }),
     ];
     let offOpen = () => {};
+    const offKeys: Record<string, () => void> = {};
     // Rebindable in Settings; re-registered when it changes.
     $effect.root(() => {
       $effect(() => {
@@ -1017,18 +1419,67 @@
         offOpen();
         offOpen = shortcut(k, () => showOpenProject());
       });
+      for (const [name, run] of [
+        ["keys.inbox", openNeedsYou],
+        ["keys.searchAll", () => (searchAllOpen = true)],
+        ["keys.jump", () => (jumpOpen = !jumpOpen)],
+        ["keys.nextTab", () => tabBy({ step: 1 })],
+        ["keys.prevTab", () => tabBy({ step: -1 })],
+        ["keys.newTab", () => newTab()],
+        ["keys.closeTab", () => activeWindow && closeTab(activeWindow)],
+        ["keys.duplicateTab", () => activeWindow && duplicateTab(activeWindow)],
+        ["keys.renameTab", () => activeWindow && (renaming = activeWindow.window_id)],
+        ["keys.moveTabLeft", () => activeWindow && moveTab(activeWindow, -1)],
+        ["keys.moveTabRight", () => activeWindow && moveTab(activeWindow, 1)],
+        ["keys.park", () => activeWindow?.focused_block_id && terminalBlocks.has(activeWindow.focused_block_id) && parkPane(activeWindow.focused_block_id)],
+      ] as const)
+        $effect(() => {
+          const k = settings[name] || defaults[name];
+          offKeys[name]?.();
+          // Ctrl+Tab stays with the recent-places switcher when that is chosen.
+          const mru = settings["tabs.ctrlTab"] === "recent" && /^ctrl\+(shift\+)?tab$/i.test(k);
+          offKeys[name] = mru ? () => {} : shortcut(k, run);
+        });
+      // Also Ctrl+PageDown / Ctrl+PageUp, and Ctrl+1..8 for a tab by number, Ctrl+9 the last.
+      // The middle button: no autoscroll or paste anywhere (a tab handles it to close).
+      const mid = (e: MouseEvent) => e.button === 1 && e.preventDefault();
+      window.addEventListener("mousedown", mid, true);
+      window.addEventListener("auxclick", mid);
+      shortcut("Ctrl+PageDown", () => tabBy({ step: 1 }));
+      shortcut("Ctrl+PageUp", () => tabBy({ step: -1 }));
+      for (let d = 1; d <= 9; d++) shortcut(`Ctrl+${d}`, () => tabBy({ index: d === 9 ? -1 : d - 1 }));
     });
+    // Back to the window (Alt+Tab, the taskbar): typing goes where it went before.
+    const offFocus = watchWindowFocus();
     (async () => {
       inAutotest = !!(await invoke("rex_autotest"));
+      // The right panel stays as it was left (open on files at first); self-tests start without it.
+      if (!inAutotest) {
+        await settingsReady();
+        // PRs became the panel's first page: show it once in place of what was open.
+        if (!settings["layout.panelPrsFirst"] && settings["layout.panel"]) {
+          setSetting("layout.panelPrsFirst", true);
+          setSetting("layout.panel", "prs");
+        }
+        side = settings["layout.panel"] || null;
+        panelRemembered = true;
+      }
       resources.start(() => servers, inAutotest);
       claude.start(() => servers, inAutotest);
       await refreshServers();
       await connectNew();
       await restoreLast();
+      if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.check(s.id).catch(() => {});
       await autotest();
     })();
     return () => {
+      clearInterval(agentTimer);
+      clearInterval(pruneTimer);
+      clearInterval(snapTimer);
+      window.removeEventListener("rex-new-tab", onNewTab);
       offOpen();
+      offFocus();
+      Object.values(offKeys).forEach((f) => f());
       un.forEach((p) => p.then((f) => f()));
     };
   });
@@ -1051,6 +1502,7 @@
 {/if}
 
 {#snippet sessionRow(srv: ServerInfo, s: Session)}
+  {@const wt = worktreeOf(srv.id, s.session_id)?.wt}
   <li data-drop="session" data-id={s.session_id} data-server={srv.id}>
     {#if renaming === `${srv.id}|${s.session_id}`}
       <EditableLabel
@@ -1067,7 +1519,7 @@
         ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
         oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
         title="{s.session_id} · double-click to rename · right-click for more"
-        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span><ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
+        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span>{#if wt}<span class="wtb" data-session-branch={wt.branch} title="Worktree .claude/worktrees/{wt.name}, branch {wt.branch}"><Icon name="branch" size={10} />{wt.branch}</span>{/if}<ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
       >
       <Menu
         items={[
@@ -1086,7 +1538,7 @@
 {/snippet}
 
 <div class="app">
-  <aside>
+  <aside style="width:{settings['layout.sidebarWidth']}px">
     <div class="brand" data-tauri-drag-region><img class="logo" src="/logo.svg" alt="" draggable="false" />Rex</div>
     {#if projects.list.length || sidebarView === "projects"}
       <div class="view-toggle">
@@ -1111,6 +1563,29 @@
         onopenproject={() => showOpenProject()}
         onanotherhost={(p) => showOpenProject(p)}
         onreveal={revealHost}
+        currentView={view}
+        onnewsession={(p, h, mode) => newProjectSession(p, h, mode)}
+        onnewtab={async (srv, s) => {
+          if (current?.server !== srv || current.session_id !== s.session_id) await openSession(srv, s);
+          for (let i = 0; i < 40 && view?.session_id !== s.session_id; i++) await new Promise((ok) => setTimeout(ok, 50));
+          const w = activeWindow;
+          const b = w?.focused_block_id;
+          if (w && b && current && isWslPane(current.server, current.session_id, b)) return newTab(likeFocused());
+          return w ? duplicateTab(w) : newTab();
+        }}
+        onclosetab={async (srv, s, wid) => {
+          if (current?.server === srv && current.session_id === s.session_id) {
+            const w = view?.windows?.find((x) => x.window_id === wid);
+            if (w) return closeTab(w);
+          }
+          const v = await rex.call<View>(srv, "session.view", { session_id: s.session_id }).catch(() => null);
+          if (settings["session.endWithLastTab"] && (v?.windows ?? []).length === 1) return endSession({ server: srv, session_id: s.session_id }, false);
+          return rex.call(srv, "session.close_window", { session_id: s.session_id, window_id: wid, undoable: true }).catch(() => {});
+        }}
+        ontab={async (srv, s, wid) => {
+          if (current?.server !== srv || current.session_id !== s.session_id) await openSession(srv, s);
+          await rex.call(srv, "session.focus_window", { session_id: s.session_id, window_id: wid }).catch(() => {});
+        }}
       />
     {:else}
     {#each servers as srv (srv.id)}
@@ -1173,12 +1648,16 @@
       <IconButton icon="settings" label="Settings (Ctrl+,)" onclick={openSettings} />
     </div>
   </aside>
+  <!-- Outside the sidebar, which scrolls. -->
+  <div class="split-host">
+    <Splitter side="right" label="Sidebar width" width={settings["layout.sidebarWidth"]} min={180} max={520} initial={defaults["layout.sidebarWidth"]} onwidth={(w, save) => (save ? setSetting("layout.sidebarWidth", w) : (settings["layout.sidebarWidth"] = w))} />
+  </div>
 
   <main>
     <!-- The title bar: tabs, then a drag area, the tools and the window buttons. -->
     <nav class="tabs" data-tauri-drag-region>
       {#if current && view}
-        {#each view.windows ?? [] as w (w.window_id)}
+        {#snippet tabEl(w: Win)}
           <!-- svelte-ignore a11y_no_static_element_interactions -->
           <div
             class="tab"
@@ -1186,8 +1665,14 @@
             class:root={blocksOf(w).some(isRoot)}
             data-drop="window"
             data-id={w.window_id}
-            onpointerdown={(e) =>
-              renaming !== w.window_id && startDrag(e, { kind: "window", id: w.window_id, label: w.label || "Window" }, onDrop)}
+            onpointerdown={(e) => {
+              // The middle button closes the tab (onauxclick); it never starts a drag.
+              if (e.button === 1) return e.preventDefault();
+              if (renaming !== w.window_id) startDrag(e, { kind: "window", id: w.window_id, label: tabTitle(w) }, onDrop);
+            }}
+            onauxclick={(e) => e.button === 1 && (e.preventDefault(), closeTab(w))}
+            oncontextmenu={(e) => (e.preventDefault(), (tabCtx = w.window_id))}
+            data-middle-closes
           >
             {#if renaming === w.window_id}
               <EditableLabel
@@ -1202,12 +1687,70 @@
                 onclick={() => focusTab(w)}
                 ondblclick={() => (renaming = w.window_id)}
                 title="{blocksOf(w).some(isRoot) ? 'Running as root · ' : ''}Double-click to rename · drag to reorder, or onto a session to move it there"
-                ><KindIcon kind={w.focused_block_id ? blockKind(current.server, current.session_id, w.focused_block_id) : blockKind("", "", "")} size={14} /><span class="sl">{tabTitle(w)}</span><ProgDot state={progs.of(current.server, current.session_id, blocksOf(w))} /></button
+                ><KindIcon kind={w.focused_block_id ? blockKind(current!.server, current!.session_id, w.focused_block_id) : blockKind("", "", "")} size={14} /><span class="sl">{tabTitle(w)}</span></button
               >
             {/if}
             <IconButton class="tab-x" icon="dismiss" size="sm" label="Close tab" onclick={() => closeTab(w)} />
+            {#if tabCtx === w.window_id}
+              {@const ws = view?.windows ?? []}
+              {@const at = ws.findIndex((x) => x.window_id === w.window_id)}
+              <Menu
+                label="Tab"
+                align="left"
+                open={true}
+                onclose={() => (tabCtx = null)}
+                items={[
+                  ...(() => {
+                    const n = prs.ofPanes(current!.server, current!.session_id, tabBlocksOf(w)).length;
+                    const b = w.focused_block_id ?? blocksOf(w)[0];
+                    return n
+                      ? [{ label: `Pull requests (${n})`, icon: "diff" as const, run: () => (focusTab(w), (side = "prs")) }, "sep" as const]
+                      : b
+                        ? [{ label: prs.explain(current!.server, current!.session_id, b), icon: "info" as const, disabled: true, run: () => {} }, "sep" as const]
+                        : [];
+                  })(),
+                  { label: "Rename", icon: "edit", keys: settings["keys.renameTab"], run: () => (renaming = w.window_id) },
+                  tabOrigin.isAgent(current!.server, w)
+                    ? { label: "Not an agent's tab", icon: "people", run: () => tabOrigin.mark(current!.server, w.window_id, "mine") }
+                    : { label: "Group with agent tabs", icon: "agents", run: () => tabOrigin.mark(current!.server, w.window_id, "agent") },
+                  ...(isDefaultWindowLabel(w) ? [] : [{ label: "Automatic name", icon: "history" as const, run: () => act("session.set_window_label", { window_id: w.window_id, label: "" }) }]),
+                  { label: "Duplicate", icon: "copy", keys: settings["keys.duplicateTab"], run: () => duplicateTab(w) },
+                  { label: blocksOf(w).length > 1 ? "Park tab in drawer (all its panes)" : "Park tab in drawer", icon: "drawer", keys: blocksOf(w).length > 1 ? undefined : settings["keys.park"], run: () => parkTab(w) },
+                  "sep",
+                  { label: "Move left", icon: "arrow-left", keys: settings["keys.moveTabLeft"], disabled: at <= 0, run: () => moveTab(w, -1) },
+                  { label: "Move right", icon: "arrow-right", keys: settings["keys.moveTabRight"], disabled: at >= ws.length - 1, run: () => moveTab(w, 1) },
+                  "sep",
+                  { label: "Close", icon: "dismiss", keys: settings["keys.closeTab"], run: () => closeTab(w) },
+                  { label: "Close others", icon: "dismiss", disabled: ws.length < 2, run: () => closeOthers(w) },
+                  { label: "Close to the right", icon: "dismiss", disabled: at >= ws.length - 1, run: () => closeOthers(w, true) },
+                  "sep",
+                  { label: "Key bar", icon: "keyboard", checked: settings["keybar.show"], run: () => setSetting("keybar.show", !settings["keybar.show"]) },
+                ]}
+              />
+            {/if}
           </div>
+        {/snippet}
+        {@const agentWs = (view.windows ?? []).filter((w) => tabOrigin.grouped(current!.server, w))}
+        {@const stripKey = `${current.server}|${current.session_id}`}
+        {#each view.windows ?? [] as w (w.window_id)}
+          {#if !agentWs.includes(w)}{@render tabEl(w)}{/if}
         {/each}
+        {#if agentWs.length}
+          {@const open = agentStripOpen[stripKey] ?? false}
+          <button
+            class="agent-chip"
+            class:open
+            class:holds={!open && agentWs.some((w) => w.window_id === activeWindow?.window_id)}
+            data-agent-chip
+            aria-expanded={open}
+            title={open ? "Hide the tabs agents opened" : `${agentWs.length} tab${agentWs.length > 1 ? "s" : ""} an agent opened: click to show`}
+            onclick={() => (agentStripOpen[stripKey] = !open)}
+            ><Icon name="agents" size={14} /><span>{agentWs.length}</span><ProgDot state={progs.of(current.server, current.session_id, agentWs.flatMap((w) => blocksOf(w)))} /><Icon name="chevron-right" size={10} /></button
+          >
+          {#each agentWs as w (w.window_id)}
+            {#if open || w.window_id === activeWindow?.window_id}{@render tabEl(w)}{/if}
+          {/each}
+        {/if}
         <div class="menu-wrap">
           <IconButton icon="add" label="New tab" onclick={() => newTab()} />
           {#if current.server === "local" && distros.length}
@@ -1239,152 +1782,179 @@
           </div>
         </div>
       {/if}
-      <WindowControls />
+      <!-- Room for the window's buttons, drawn above everything (dialogs too) at the top right. -->
+      <div class="caption-space" aria-hidden="true"></div>
     </nav>
-    {#if current && view}
-      <div class="panes" class:multi={placed.length > 1}>
-        <!-- One title bar for the whole tab, for its focused pane (hidden with a single pane: the tab says it). -->
-        {#if placed.length}
-          {@const shown = placed.filter((x) => !x.hidden)}
-          {@const fb = shown.find((x) => x.block_id === activeWindow?.focused_block_id)?.block_id ?? shown[0]?.block_id ?? placed[0].block_id}
-          {#key fb}
-            <PaneHeader
-              block={fb}
-              kind={blockKind(current.server, current.session_id, fb)}
-              label={blockLabel(fb)}
-              st={progs.get(current.server, current.session_id, fb)}
-              root={isRoot(fb)}
-              panes={allPanes.filter((x) => x.id !== fb)}
-              windows={otherWindows}
-              sessions={otherSessions}
-              map={shown.map((x) => ({
-                id: x.block_id,
-                label: blockLabel(x.block_id),
-                rect: x.rect,
-                st: progs.get(current!.server, current!.session_id, x.block_id),
-                kind: blockKind(current!.server, current!.session_id, x.block_id),
-                focused: x.block_id === fb,
-              }))}
-              onfocuspane={focusPane}
-              onrename={(label) => act("session.set_block_label", { block_id: fb, label })}
-              onswap={(b) => move((m) => m.swap(fb, b))}
-              ontowindow={(w) => move((m) => (w ? m.toWindow(fb, w) : m.toNewWindow(fb)))}
-              ontosession={(sid) => move((m) => m.blockToSession(fb, sid))}
-              onclose={() => act("block.close", { block_id: fb, undoable: true })}
-              onpark={() => parkPane(fb)}
-              ondragstart={(e) => startDrag(e, { kind: "block", id: fb, label: blockLabel(fb) }, onDrop)}
-            >
-              {#snippet badge()}<PaneUsage server={current!.server} session={current!.session_id} block={fb} />{/snippet}
-              {#snippet tools()}
-                {#if terminalBlocks.has(fb)}<BroadcastToggle part="button" server={current!.server} session={current!.session_id} block={fb} />{/if}
-              {/snippet}
-            </PaneHeader>
+    <div class="work">
+      {#if current && view}
+        <div class="pcol">
+        {#if prs.view && prs.view.server === current.server && prs.view.session === current.session_id}
+          {#key prs.view.url}
+            <PrView target={prs.view} {blockLabel} onclose={() => (prs.view = null)} />
           {/key}
         {/if}
-        <div class="pane-area">
-          {#key `${current.server}/${current.session_id}/${epoch}`}
-            {#each placedAll as p (p.block_id)}
-              <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-              <div
-                class="pane"
-                class:inactive={!p.active}
-                aria-hidden={!p.active}
-                data-block={p.block_id}
-                class:focused={p.block_id === activeWindow?.focused_block_id}
-                class:root={isRoot(p.block_id)}
-                style="left:{p.rect[0] * 100}%;top:{p.rect[1] * 100}%;width:{p.rect[2] * 100}%;height:{p.rect[3] *
-                  100}%;z-index:{p.z};display:{p.hidden ? 'none' : 'block'}"
-                onmousedown={() => focusPane(p.block_id)}
-                data-drop="block"
-                data-id={p.block_id}
+        <div class="panes" class:multi={placed.length > 1}>
+          <!-- One title bar for the whole tab, for its focused pane (hidden with a single pane: the tab says it). -->
+          {#if placed.length}
+            {@const shown = placed.filter((x) => !x.hidden)}
+            {@const fb = shown.find((x) => x.block_id === activeWindow?.focused_block_id)?.block_id ?? shown[0]?.block_id ?? placed[0].block_id}
+            {#key fb}
+              <PaneHeader
+                block={fb}
+                kind={blockKind(current.server, current.session_id, fb)}
+                label={blockLabel(fb)}
+                st={progs.get(current.server, current.session_id, fb)}
+                root={isRoot(fb)}
+                panes={allPanes.filter((x) => x.id !== fb)}
+                windows={otherWindows}
+                sessions={otherSessions}
+                map={shown.map((x) => ({
+                  id: x.block_id,
+                  label: blockLabel(x.block_id),
+                  rect: x.rect,
+                  st: progs.get(current!.server, current!.session_id, x.block_id),
+                  kind: blockKind(current!.server, current!.session_id, x.block_id),
+                  focused: x.block_id === fb,
+                }))}
+                onfocuspane={focusPane}
+                onrename={(label) => act("session.set_block_label", { block_id: fb, label })}
+                onswap={(b) => move((m) => m.swap(fb, b))}
+                ontowindow={(w) => move((m) => (w ? m.toWindow(fb, w) : m.toNewWindow(fb)))}
+                ontosession={(sid) => move((m) => m.blockToSession(fb, sid))}
+                onclose={() => act("block.close", { block_id: fb, undoable: true })}
+                onpark={() => parkPane(fb)}
+                prInfo={{ text: prs.ofPane(current!.server, current!.session_id, fb).length ? `Pull requests: ${prs.explain(current!.server, current!.session_id, fb)}` : prs.explain(current!.server, current!.session_id, fb) }}
+                onshowprs={() => (side = "prs")}
+                keybar={settings["keybar.show"]}
+                ontogglekeybar={() => setSetting("keybar.show", !settings["keybar.show"])}
+                ondragstart={(e) => startDrag(e, { kind: "block", id: fb, label: blockLabel(fb) }, onDrop)}
               >
-                {#if terminalBlocks.has(p.block_id)}<BroadcastToggle part="frame" server={current.server} session={current.session_id} block={p.block_id} />{/if}
-                <div class="pane-body">
-                {#if terminalBlocks.has(p.block_id)}
-                  <TerminalPane
-                    bind:this={panes[p.block_id]}
-                    server={current.server}
-                    sessionId={current.session_id}
-                    blockId={p.block_id}
-                    clientId={clientIds[current.server] ?? ""}
-                    focused={p.block_id === activeWindow?.focused_block_id}
-                    visible={p.active && !p.hidden}
-                    onsplit={(d) => (focusPane(p.block_id), split(d))}
-                    onclosepane={() => act("block.close", { block_id: p.block_id, undoable: true })}
-                    onfocus={() => focusPane(p.block_id)}
-                  />
-                {:else}
-                  <EmptyState icon="window" title="This block isn't a terminal" />
-                {/if}
-                {#if owners[p.block_id] && clientIds[current.server] && owners[p.block_id] !== clientIds[current.server] && terminalBlocks.has(p.block_id)}
-                  <OwnerBadge
-                    server={current.server}
-                    session={current.session_id}
-                    block={p.block_id}
-                    owner={owners[p.block_id]}
-                    ontakeover={() => panes[p.block_id]?.takeOver()}
-                  />
-                {/if}
+                {#snippet badge()}<PaneUsage server={current!.server} session={current!.session_id} block={fb} />{/snippet}
+                {#snippet tools()}
+                  {#if terminalBlocks.has(fb)}<BroadcastToggle part="button" server={current!.server} session={current!.session_id} block={fb} />{/if}
+                {/snippet}
+              </PaneHeader>
+            {/key}
+          {/if}
+          <div class="pane-area">
+            {#key `${current.server}/${current.session_id}/${epoch}`}
+              {#each placedAll as p (p.block_id)}
+                <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+                <div
+                  class="pane"
+                  class:inactive={!p.active}
+                  aria-hidden={!p.active}
+                  data-block={p.block_id}
+                  class:focused={p.block_id === activeWindow?.focused_block_id}
+                  class:root={isRoot(p.block_id)}
+                  style="left:{p.rect[0] * 100}%;top:{p.rect[1] * 100}%;width:{p.rect[2] * 100}%;height:{p.rect[3] *
+                    100}%;z-index:{p.z};display:{p.hidden ? 'none' : 'block'}"
+                  onmousedown={() => focusPane(p.block_id)}
+                  data-drop="block"
+                  data-id={p.block_id}
+                >
+                  {#if terminalBlocks.has(p.block_id)}<BroadcastToggle part="frame" server={current.server} session={current.session_id} block={p.block_id} />{/if}
+                  <div class="pane-body">
+                  {#if terminalBlocks.has(p.block_id)}
+                    <TerminalPane
+                      bind:this={panes[p.block_id]}
+                      server={current.server}
+                      sessionId={current.session_id}
+                      blockId={p.block_id}
+                      clientId={clientIds[current.server] ?? ""}
+                      focused={p.block_id === activeWindow?.focused_block_id}
+                      visible={p.active && !p.hidden}
+                      onsplit={(d) => (focusPane(p.block_id), split(d))}
+                      onclosepane={() => act("block.close", { block_id: p.block_id, undoable: true })}
+                      onpark={() => parkPane(p.block_id)}
+                      onfocus={() => focusPane(p.block_id)}
+                    />
+                  {:else}
+                    <EmptyState icon="window" title="This block isn't a terminal" />
+                  {/if}
+                  {#if owners[p.block_id] && clientIds[current.server] && owners[p.block_id] !== clientIds[current.server] && terminalBlocks.has(p.block_id)}
+                    <OwnerBadge
+                      server={current.server}
+                      session={current.session_id}
+                      block={p.block_id}
+                      owner={owners[p.block_id]}
+                      ontakeover={() => panes[p.block_id]?.takeOver()}
+                    />
+                  {/if}
+                  </div>
                 </div>
+              {/each}
+            {/key}
+          </div>
+          {#if !(view.windows ?? []).length}
+            <EmptyState icon="window" title="This session has no tabs" text="It stays on the server until you end it.">
+              <div class="empty-actions">
+                <Button variant="accent" icon="add" onclick={() => newTab()}>New tab</Button>
+                <Button icon="power" onclick={() => endSession()}>End session</Button>
               </div>
-            {/each}
-          {/key}
+            </EmptyState>
+          {:else if !placed.length}<EmptyState icon="window" title="This window has no blocks" />{/if}
+          <ThemeSync server={current.server} session={current.session_id} blocks={placed.map((p) => p.block_id).filter((b) => terminalBlocks.has(b))} />
         </div>
-        {#if !(view.windows ?? []).length}
-          <EmptyState icon="window" title="This session has no tabs" text="It stays on the server until you end it.">
-            <div class="empty-actions">
-              <Button variant="accent" icon="add" onclick={() => newTab()}>New tab</Button>
-              <Button icon="power" onclick={() => endSession()}>End session</Button>
-            </div>
-          </EmptyState>
-        {:else if !placed.length}<EmptyState icon="window" title="This window has no blocks" />{/if}
-        <ThemeSync server={current.server} session={current.session_id} blocks={placed.map((p) => p.block_id).filter((b) => terminalBlocks.has(b))} />
-      </div>
-    {:else}
-      <div class="stage">
-        {#if current}
-          <EmptyState busy title="Attaching…" />
-        {:else}
-          <EmptyState
-            icon="terminal"
-            title="Click ＋ to start a session"
-            text="Or pick a session on the left. Sessions keep running on the server when you close the window."
-            hints={[
-              { keys: "Ctrl+,", label: "Settings" },
-              { keys: "Ctrl+Shift+C", label: "Copy selection" },
-              { keys: "Ctrl+V", label: "Paste" },
-            ]}
-          >
-            {#if servers.find((x) => x.id === "local")?.status === "connected"}
-              <Button variant="accent" icon="add" onclick={() => newSession("local")}>New session on This PC</Button>
-            {/if}
-          </EmptyState>
+        {#if settings["keybar.show"]}
+          <KeyBar
+            server={current.server}
+            session={current.session_id}
+            block={activeWindow?.focused_block_id && terminalBlocks.has(activeWindow.focused_block_id) ? activeWindow.focused_block_id : null}
+            onclose={() => setSetting("keybar.show", false)}
+          />
         {/if}
-      </div>
+        </div>
+      {:else}
+        <div class="stage">
+          {#if current}
+            <EmptyState busy title="Attaching…" />
+          {:else}
+            <EmptyState
+              icon="terminal"
+              title="Click ＋ to start a session"
+              text="Or pick a session on the left. Sessions keep running on the server when you close the window."
+              hints={[
+                { keys: "Ctrl+,", label: "Settings" },
+                { keys: "Ctrl+Shift+C", label: "Copy selection" },
+                { keys: "Ctrl+V", label: "Paste" },
+              ]}
+            >
+              {#if servers.find((x) => x.id === "local")?.status === "connected"}
+                <Button variant="accent" icon="add" onclick={() => newSession("local")}>New session on This PC</Button>
+              {/if}
+            </EmptyState>
+          {/if}
+        </div>
+      {/if}
+    <!-- The side panels sit beside the panes, under the title bar: the window's buttons stay in its top-right corner. -->
+    {#if side && current && view && servers.find((s) => s.id === current!.server)}
+      <SidePanel
+        server={servers.find((s) => s.id === current!.server)!}
+        session={current.session_id}
+        win={activeWindow?.window_id}
+        block={activeWindow?.focused_block_id && terminalBlocks.has(activeWindow.focused_block_id) ? activeWindow.focused_block_id : null}
+        revision={view.revision}
+        bind:tab={side}
+        {blockLabel}
+        tabBlocks={tabBlocksOf(activeWindow)}
+        onclose={() => (side = null)}
+      />
     {/if}
+    {#if panel && servers.find((s) => s.id === panel!.server)}
+      <ServerPanel
+        server={servers.find((s) => s.id === panel!.server)!}
+        {servers}
+        bind:tab={panel.tab}
+        files={panel.files}
+        onclose={() => (panel = null)}
+      />
+    {/if}
+    </div>
   </main>
-  {#if side && current && view && servers.find((s) => s.id === current!.server)}
-    <SidePanel
-      server={servers.find((s) => s.id === current!.server)!}
-      session={current.session_id}
-      block={activeWindow?.focused_block_id && terminalBlocks.has(activeWindow.focused_block_id) ? activeWindow.focused_block_id : null}
-      revision={view.revision}
-      bind:tab={side}
-      {blockLabel}
-      onclose={() => (side = null)}
-    />
-  {/if}
-  {#if panel && servers.find((s) => s.id === panel!.server)}
-    <ServerPanel
-      server={servers.find((s) => s.id === panel!.server)!}
-      {servers}
-      bind:tab={panel.tab}
-      files={panel.files}
-      onclose={() => (panel = null)}
-    />
-  {/if}
   <FileDrop {servers} {current} onserverdrop={(s, files) => openPanel(s, "files", files)} />
 </div>
+<div class="caption-fixed"><WindowControls /></div>
 <CommandPalette
   bind:this={palette}
   server={current?.server ?? servers.find((s) => s.status === "connected")?.id ?? null}
@@ -1396,6 +1966,7 @@
 />
 <AgentDashboard
   bind:open={dashOpen}
+  bind:filter={dashFilter}
   {serverLabel}
   {sessionLabel}
   blockLabel={(server, sid, block) =>
@@ -1403,6 +1974,25 @@
       ? blockLabel(block)
       : (procs.title(server, sid, block) ?? progs.labels[`${server}|${sid}|${block}`] ?? block.slice(-6))}
   onjump={goToBlock}
+/>
+<SearchAll
+  bind:open={searchAllOpen}
+  servers={servers.filter((s) => s.status === "connected").map((s) => s.id)}
+  {serverLabel}
+  {sessionLabel}
+  blockLabel={anyBlockLabel}
+  onjump={findInPane}
+/>
+<ShortcutHints items={async () => { await palette?.load(); return palette?.getItems() ?? []; }} />
+<JumpTo
+  bind:open={jumpOpen}
+  servers={servers.filter((s) => s.status === "connected").map((s) => s.id)}
+  {serverLabel}
+  {sessionLabel}
+  blockLabel={anyBlockLabel}
+  onsession={(server, sid) => jumpTo(server, { session_id: sid })}
+  onwindow={async (server, sid, wid) => (await jumpTo(server, { session_id: sid }), await rex.call(server, "session.focus_window", { session_id: sid, window_id: wid }).catch(() => {}))}
+  onblock={goToBlock}
 />
 <TemplatesDialog
   bind:this={templatesDlg}
@@ -1419,6 +2009,16 @@
   defaultServer={current?.server ?? "local"}
   onopen={openProject}
 />
+<WorktreeDialog bind:this={wtDlg} bind:open={wtOpen} onmade={worktreeMade} onmain={() => wtFor && openProject(wtFor.h.server, wtFor.h.path, wtFor.p, true)} />
+<Dialog bind:open={wtGoneOpen} title="Remove the worktree too?" width={460} onclose={() => (wtGone = null)}>
+  <p class="wtq" data-wt-gone={wtGone?.wt.name ?? ""}>
+    Worktree <b>{wtGone?.wt.name}</b> (branch <b>{wtGone?.wt.branch}</b>) has no uncommitted changes and no commits that aren't merged, so nothing is lost. Remove the folder and the branch? (Ctrl+Shift+T can't bring the folder back.)
+  </p>
+  {#snippet footer()}
+    <Button data-wt-keep onclick={() => ((wtGoneOpen = false), wtGone && forgetWorktree(wtGone.host, wtGone.session), (wtGone = null))}>Keep it</Button>
+    <Button variant="accent" data-wt-remove onclick={removeWorktree}>Remove</Button>
+  {/snippet}
+</Dialog>
 <ClientRequests bind:this={clientRequests} servers={() => servers} />
 <MultiRun bind:this={multiRun} {servers} />
 {#if resumeFor}
@@ -1437,6 +2037,11 @@
   }
 
   /* ---------- sidebar */
+  .split-host {
+    position: relative;
+    width: 0;
+    flex: none;
+  }
   aside {
     width: var(--sidebar-w);
     flex: none;
@@ -1663,6 +2268,27 @@
     display: none;
   }
   /* ---------- main column */
+  .caption-space {
+    width: 138px;
+    flex: none;
+  }
+  .caption-fixed {
+    position: fixed;
+    top: 0;
+    right: 0;
+    height: var(--tabbar-h);
+    display: flex;
+    z-index: 6000;
+  }
+  .work {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+  .work > :global(*:not(aside)) {
+    flex: 1;
+    min-width: 0;
+  }
   main {
     flex: 1;
     min-width: 0;
@@ -1707,6 +2333,36 @@
       0 0 0 1px var(--stroke-card),
       0 1px 0 0 var(--bg-term);
     animation: rex-fade-in var(--dur-normal) var(--ease-std);
+  }
+  /* Tabs agents opened, folded into one chip after the user's own. */
+  .agent-chip {
+    align-self: center;
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    height: 24px;
+    margin: 0 4px 4px 6px;
+    padding: 0 7px;
+    border: 1px solid var(--stroke-divider);
+    border-radius: 12px;
+    background: transparent;
+    color: var(--text-3);
+    font-size: var(--fs-caption);
+    flex: none;
+  }
+  .agent-chip:hover {
+    background: var(--fill-subtle-hover);
+    color: var(--text-1);
+  }
+  .agent-chip.holds {
+    border-color: var(--accent);
+    color: var(--text-1);
+  }
+  .agent-chip > :global(svg:last-child) {
+    transition: transform var(--dur-fast) var(--ease-out);
+  }
+  .agent-chip.open > :global(svg:last-child) {
+    transform: rotate(180deg);
   }
   /* Thin separators between inactive tabs */
   .tab:not(.active):not(:hover) + .tab:not(.active):not(:hover)::before {
@@ -1775,6 +2431,12 @@
   }
 
   /* Pane area: one rounded "content" surface. */
+  .pcol {
+    position: relative;
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
   .panes {
     position: relative;
     flex: 1;
@@ -1805,6 +2467,29 @@
   }
   .panes.multi .pane-area {
     top: var(--pane-header-h);
+  }
+  .wtb {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    flex: none;
+    max-width: 45%;
+    margin-left: auto;
+    padding: 0 6px;
+    border-radius: 999px;
+    background: var(--fill-subtle-hover);
+    color: var(--text-3);
+    font-family: var(--font-mono);
+    font-size: 10.5px;
+    line-height: 16px;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .wtq {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
   }
   li button.sess,
   .tab-label {

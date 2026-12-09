@@ -9,6 +9,7 @@
   import EditableLabel from "./EditableLabel.svelte";
   import StatusDot from "./StatusDot.svelte";
   import KindIcon from "./ui/KindIcon.svelte";
+  import Icon from "./ui/Icon.svelte";
   import type { BlockStatus } from "./status.svelte";
 
   type Target = { id: string; label: string };
@@ -41,6 +42,12 @@
     kind?: import("./ui/kinds").Kind;
     /** Buttons before the menu (broadcast toggle). */
     tools?: import("svelte").Snippet;
+    /** The pane's pull request, or why there is none (first line of the menu). */
+    prInfo?: { text: string };
+    /** Show the tab's pull requests in the right panel. */
+    onshowprs?: () => void;
+    keybar?: boolean;
+    ontogglekeybar?: () => void;
   };
   let {
     block,
@@ -62,6 +69,10 @@
     badge,
     kind,
     tools,
+    prInfo,
+    onshowprs,
+    keybar = false,
+    ontogglekeybar,
   }: Props = $props();
   let menu = $state(false);
   popover(() => menu, () => (menu = false));
@@ -102,11 +113,17 @@
     </div>
   {/if}
   {@render tools?.()}
+  {#if onpark}<button class="hb park" title="Park in drawer (keeps running)" aria-label="Park in drawer" data-park-pane onpointerdown={(e) => e.stopPropagation()} onclick={onpark}><Icon name="drawer" size={13} /></button>{/if}
   <button class="pm" title="Pane actions" onpointerdown={(e) => e.stopPropagation()} onclick={() => (menu = !menu)}>⋯</button>
   {#if menu}
     <!-- svelte-ignore a11y_click_events_have_key_events -->
     <div class="backdrop" onpointerdown={(e) => e.stopPropagation()} onclick={() => (menu = false)}></div>
     <div class="pmenu" onpointerdown={(e) => e.stopPropagation()}>
+      {#if prInfo}
+        {#if onshowprs && prInfo.text.startsWith("Pull requests:")}<button data-pr-menu onclick={() => pick(onshowprs)}>{prInfo.text}</button>
+        {:else}<div class="sub info" data-pr-menu>{prInfo.text}</div>{/if}
+        <hr />
+      {/if}
       <button onclick={() => pick(() => (editing = true))}>Rename…</button>
       {#if panes.length}
         <div class="sub">Swap with</div>
@@ -122,6 +139,7 @@
       <hr />
       {#if onpark}<button onclick={() => pick(onpark)}>Park in drawer</button>{/if}
       <button onclick={() => pick(onclose)}>Close pane</button>
+      {#if ontogglekeybar}<hr /><button onclick={() => pick(ontogglekeybar)}>{keybar ? "Hide" : "Show"} key bar</button>{/if}
     </div>
   {/if}
 </div>
@@ -208,7 +226,8 @@
     background-color: var(--dot-ok);
     opacity: 0.9;
   }
-  .pm {
+  .pm,
+  .hb {
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -227,11 +246,13 @@
       background-color var(--dur-fast) var(--ease-std),
       color var(--dur-fast) var(--ease-std);
   }
-  .pm:hover {
+  .pm:hover,
+  .hb:hover {
     color: var(--text-1);
     background: var(--fill-subtle-hover);
   }
-  .pm:active {
+  .pm:active,
+  .hb:active {
     background: var(--fill-subtle-pressed);
   }
   .backdrop {

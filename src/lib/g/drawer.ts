@@ -25,7 +25,15 @@ export async function listParked(server: string, session: string): Promise<Parke
   return out;
 }
 
-export function park(server: string, session: string, block: string) {
+/** Park a block. Rex ends a session with no pane left in a window, and the parked
+ * block with it: parking the session's last placed pane first opens a new tab
+ * (a shell in the same place) so the session, and the parked program, live on. */
+export async function park(server: string, session: string, block: string) {
+  const view = await rex.call<View>(server, "session.view", { session_id: session });
+  const placed = (view.windows ?? []).flatMap((w) => w.layers.flatMap((l) => leaves(l.layout).map((x) => x.block_id)));
+  if (placed.length === 1 && placed[0] === block) {
+    await rex.call(server, "session.new_window", { session_id: session, layout: { block: { flavor: SHELL } }, focus: true });
+  }
   return rex.call(server, "session.detach_block", { session_id: session, block_id: block });
 }
 

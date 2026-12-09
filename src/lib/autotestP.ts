@@ -205,7 +205,7 @@ export async function autotestP(name: string, out: Out, c: CtxP) {
     // ------------------------------------------------------------ sidebar
     const row = () => document.querySelector<HTMLElement>('.proj[data-project="p-alpha"]');
     check(r, "row has a host OS icon", !!row()?.querySelector(".os [data-kind]"));
-    check(r, "row tooltip is the path", (row()?.querySelector("button")?.getAttribute("title") ?? "").includes(alpha));
+    check(r, "row tooltip is the path", (row()?.querySelector("button.prow")?.getAttribute("title") ?? "").includes(alpha));
     check(r, "no dot while idle", !row()?.querySelector("[data-status]"));
     const other = await rex.call(S, "session.create", { label: "rex4w-test-p-other", initial_windows: [{ layout: { block: { flavor: "com.superlogical.terminal.shell" } } }] });
     made.add(other.session_id);
@@ -223,7 +223,10 @@ export async function autotestP(name: string, out: Out, c: CtxP) {
     await saveProjects();
     ensureHost(S, joinPath(src, "p-delta2"), pG);
     await tick();
-    check(r, "a project on several hosts lists them", document.querySelectorAll('.proj[data-project="p-gamma"] .hosts li').length === 2);
+    // Its hosts show when the project is opened up (chevron).
+    document.querySelector<HTMLElement>('.proj[data-project="p-gamma"] .proj-chev')?.click();
+    await tick();
+    check(r, "a project on several hosts lists them", document.querySelectorAll('.proj[data-project="p-gamma"] .hosts > li').length === 2);
     pG.hosts.splice(1, 1);
     await saveProjects();
 

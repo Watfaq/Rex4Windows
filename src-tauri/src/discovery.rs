@@ -162,6 +162,9 @@ pub fn ssh_prepare(dest: String) -> impl Fn() -> BoxFuture<'static, Result<Endpo
                     return Ok(Endpoint::Tcp { host: "127.0.0.1".into(), port: *port, tls: false });
                 }
             }
+            if crate::shutting_down() {
+                bail!("Windows is shutting down");
+            }
             let out = no_window(Command::new("ssh").args(["-T", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no"]))
                 .args(SSH_OPTS)
                 .args(["--", &dest, "sh", "-c", &format!("'{STATUS_SCRIPT}'")])

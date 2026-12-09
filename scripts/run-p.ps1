@@ -47,7 +47,7 @@ Remove-Item Env:REX4W_AUTOTEST, Env:REX_PIPE, Env:REX4W_PROJECTS_FILE, Env:REX4W
 $deadline = (Get-Date).AddSeconds($TimeoutSec)
 while ((Get-Date) -lt $deadline) {
   Start-Sleep -Milliseconds 700
-  if (Select-String -Path $out -Pattern '"name":"p-' -SimpleMatch -Quiet -ErrorAction SilentlyContinue) { break }
+  if (Select-String -Path $out -Pattern "`"name`":`"$Scenario`"" -SimpleMatch -Quiet -ErrorAction SilentlyContinue) { break }
 }
 Start-Sleep -Milliseconds 300
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue

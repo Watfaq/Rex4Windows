@@ -21,6 +21,7 @@ import { visibility } from "./poll.svelte";
 import { paneIndex } from "./panes.svelte";
 import { parseResetText, tokensOf } from "./format";
 import { procs } from "../procinfo.svelte";
+import { groupUsage, projectDir, type URow } from "./group";
 
 type Ctx = {
   newSession: (server: string, label: string) => Promise<unknown>;
@@ -270,7 +271,50 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
   ok("dashboard: account card", !!document.querySelector(`.hostcard [data-usage-account="${ACCOUNT}"]`));
   // shell:test read only replies local already counted, so it has no share of its own.
   ok("dashboard: by device", !!document.querySelector('.hostcard [data-device="local"]') && !document.querySelector('.hostcard [data-device="shell:test"]'));
+  // Grouped by project: the session's row sits under its project's header, which folds it.
+  let gh = document.querySelector<HTMLElement>(`tr[data-usage-session="${SID_A}"]`)?.previousElementSibling as HTMLElement | null;
+  while (gh && !gh.matches("tr.ghead")) gh = gh.previousElementSibling as HTMLElement | null;
+  const ghName = gh?.dataset.usageGroup;
+  // The same session can show under two hosts (shell:test reads this PC's transcripts too).
+  const nA = () => document.querySelectorAll(`tr[data-usage-session="${SID_A}"]`).length;
+  const nBefore = nA();
+  ok("dashboard: project group", !!gh && gh.dataset.open === "true" && !!gh.querySelector("[data-group-cost]"));
+  gh?.click();
+  ok("dashboard: group folds", await until(() => nA() === nBefore - 1, 3000, sleep) && Object.values(JSON.parse(localStorage.getItem("rex4w.usageOpen") ?? "{}")).includes(false));
+  document.querySelector<HTMLElement>(`tr.ghead[data-usage-group="${ghName}"]`)?.click();
+  ok("dashboard: group unfolds", await until(() => nA() === nBefore, 3000, sleep));
+  localStorage.removeItem("rex4w.usageOpen");
   c.closeDash();
+
+  // ---- 6b. grouping (synthetic)
+  {
+    const T = (cost: number) => ({ input: cost * 1000, output: 0, cache_read: 0, cache_write: 0, cost, messages: 1 });
+    let n = 0;
+    const mk = (server: string, cwd: string, cost: number, pane = false): URow => ({
+      server,
+      s: { id: `g${n++}`, cwd, file: "", first: 0, last: n, model: "m", totals: T(cost), today: T(0), window: T(0) },
+      pane: pane ? { session: "s", block: "b" } : null,
+    });
+    const rows: URow[] = [];
+    // Big project: 3 large sessions, 9 tiny ones (one of them in a pane), and a worktree session.
+    for (const c of [30, 20, 10]) rows.push(mk("local", "C:/work/big", c));
+    for (let i = 0; i < 9; i++) rows.push(mk("local", "C:/work/big", 0.1, i === 0));
+    rows.push(mk("local", "C:/work/big/.claude/worktrees/x", 5));
+    // Middle project; the same folder on another host is its own group.
+    rows.push(mk("local", "/home/u/mid", 20), mk("wsl", "/home/u/mid", 10));
+    // Tiny projects, each well under 1%.
+    for (let i = 0; i < 4; i++) rows.push(mk("local", `/home/u/tiny${i}`, 0.05));
+    const g = groupUsage(rows);
+    const big = g.find((x) => x.label === "work/big");
+    const others = g.find((x) => x.key === "others");
+    report.grouping = g.map((x) => ({ label: x.label, cost: +x.total.cost.toFixed(2), shown: x.shown.length, folded: x.folded.length, groups: x.groups?.length }));
+    ok("group: worktree in its project", projectDir("C:/work/big/.claude/worktrees/x") === "C:/work/big" && !!big && big.shown.length + big.folded.length === 13);
+    ok("group: sorted by usage", g[0] === big && g.slice(0, -1).every((x, i, a) => i === 0 || a[i - 1].total.cost >= x.total.cost));
+    ok("group: top shown, tiny folded, pane kept", big?.shown.length === 6 && big.folded.length === 7 && big.shown.some((r) => r.pane) && Math.abs(big.foldedTotal.cost - 0.7) < 1e-9);
+    ok("group: per host", g.filter((x) => x.label === "u/mid").length === 2);
+    ok("group: tiny projects in Others", others?.groups?.length === 4 && g[g.length - 1] === others && Math.abs(others.total.cost - 0.2) < 1e-9);
+    ok("group: one tiny alone stays", !groupUsage(rows.filter((r) => !/tiny[123]/.test(r.s.cwd))).some((x) => x.key === "others"));
+  }
 
   // ---- 7. polling stops while the window is hidden
   const w = getCurrentWindow();

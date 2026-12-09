@@ -185,6 +185,10 @@ fn placement_ok(s: &WindowState, monitors: &[Rect]) -> bool {
 struct Tracker {
     last: Mutex<Option<WindowState>>,
     path: Mutex<Option<PathBuf>>,
+    /// When the window last got focus (see on_window_event).
+    focused: Mutex<Option<std::time::Instant>>,
+    /// Bumped on every move or resize; a save waits until it has been still for a moment.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 fn current_state(w: &WebviewWindow, prev: Option<WindowState>) -> Option<WindowState> {
@@ -192,12 +196,12 @@ fn current_state(w: &WebviewWindow, prev: Option<WindowState>) -> Option<WindowS
     if w.is_minimized().unwrap_or(false) {
         return prev;
     }
-    if maximized {
-        // Keep the normal geometry to come back to.
-        return prev.map(|p| WindowState { maximized: true, ..p });
-    }
     let pos = w.outer_position().ok()?;
     let size = w.inner_size().ok()?;
+    if maximized {
+        // Keep the normal geometry to come back to (none yet: the maximized one).
+        return Some(prev.map_or(WindowState { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: true }, |p| WindowState { maximized: true, ..p }));
+    }
     Some(WindowState { x: pos.x, y: pos.y, width: size.width, height: size.height, maximized: false })
 }
 
@@ -216,17 +220,24 @@ pub fn setup(app: &AppHandle) {
     let backdrop = settings["appearance.backdrop"].as_str().unwrap_or("mica").to_string();
     apply_chrome(&w, &theme, &backdrop);
 
-    if autotest() {
+    // Self-tests keep the default size, unless one checks this with a file of its own
+    // (REX4W_WINDOW_STATE_FILE): never the user's window-state.json.
+    let test_file = std::env::var_os("REX4W_WINDOW_STATE_FILE").filter(|p| !p.is_empty()).map(PathBuf::from);
+    if autotest() && test_file.is_none() {
         return;
     }
     app.manage(Tracker::default());
-    let path = config_file(app, "window-state.json");
+    let path = if autotest() { test_file } else { config_file(app, "window-state.json") };
     let saved = path
         .as_ref()
         .and_then(|p| std::fs::read(p).ok())
         .and_then(|b| serde_json::from_slice::<WindowState>(&b).ok());
     *app.state::<Tracker>().path.lock().unwrap() = path;
-    if let Some(s) = saved {
+    if let (Some(s), true) = (saved, autotest()) {
+        // A self-test's window stays off-screen: only its size comes back.
+        let _ = w.set_size(PhysicalSize::new(s.width, s.height));
+        *app.state::<Tracker>().last.lock().unwrap() = Some(s);
+    } else if let Some(s) = saved {
         let monitors: Vec<Rect> = w
             .available_monitors()
             .unwrap_or_default()
@@ -253,8 +264,34 @@ pub fn setup(app: &AppHandle) {
             let prev = *t.last.lock().unwrap();
             let now = current_state(&win, prev);
             *t.last.lock().unwrap() = now;
+            // Saved once it has been still for 400 ms: the app may be ended without
+            // closing its window (a new version replacing it, a sign-out), so a save
+            // on close alone often never happened.
+            if now.is_some() && now != prev {
+                let mine = t.generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let w2 = win.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(400));
+                    if w2.state::<Tracker>().generation.load(std::sync::atomic::Ordering::SeqCst) == mine {
+                        save_state(&w2);
+                    }
+                });
+            }
         }
         WindowEvent::CloseRequested { .. } | WindowEvent::Destroyed => save_state(&win),
+        // Back to the window (Alt+Tab, the taskbar): give the page keyboard focus again and
+        // let it put the caret back where it was (+page.svelte restoreFocus), so typing
+        // needs no click first. At most once per 250 ms, in case focusing echoes an event.
+        WindowEvent::Focused(true) => {
+            let t = win.state::<Tracker>();
+            let mut last = t.focused.lock().unwrap();
+            if last.map_or(true, |at| at.elapsed() > std::time::Duration::from_millis(250)) {
+                *last = Some(std::time::Instant::now());
+                let webview: &tauri::Webview = win.as_ref();
+                let _ = webview.set_focus();
+                let _ = tauri::Emitter::emit(&win, "rex-window-focused", ());
+            }
+        }
         _ => {}
     });
 }

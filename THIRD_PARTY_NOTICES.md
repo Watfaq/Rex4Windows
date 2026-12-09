@@ -20,6 +20,6 @@ The Windows, PowerShell, Command Prompt, SSH, fish, Codex and generic agent glyp
 
 ## Libraries
 
-npm and Cargo dependencies (Tauri, Svelte, xterm.js and others) are used under their own
-licenses, listed in `package-lock.json` and `src-tauri/Cargo.lock`; their license texts ship
-with each package.
+npm and Cargo dependencies (Tauri, Svelte, xterm.js, CodeMirror and Lezer (MIT), marked (MIT),
+DOMPurify (Apache-2.0 or MPL-2.0) and others) are used under their own licenses, listed in
+`package-lock.json` and `src-tauri/Cargo.lock`; their license texts ship with each package.

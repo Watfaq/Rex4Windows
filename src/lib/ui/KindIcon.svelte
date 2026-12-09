@@ -1,7 +1,8 @@
 <script lang="ts">
   // An OS or program icon (kinds.ts): monochrome in the text color, and the
   // brand's own color only while its row is hovered or selected (a parent with
-  // .active, .selected, .focused, [aria-selected=true] or :hover).
+  // .active, .selected, .focused, [aria-selected=true] or :hover). Claude is always
+  // in its orange, also where an active tab's accent color would turn it blue.
   import Icon from "./Icon.svelte";
   import { brands } from "./brands";
   import { brandTint, type Kind } from "./kinds";
@@ -12,7 +13,7 @@
 </script>
 
 {#if b}
-  <svg class="ki {cls}" class:tint={!!tint} style={tint ? `--brand:${tint}` : ""} width={size} height={size} viewBox="-2 -2 28 28" fill="currentColor" role="img" aria-label={kind.title} data-kind={kind.brand}>
+  <svg class="ki {cls}" class:tint={!!tint} class:always={kind.brand === "claude"} style={tint ? `--brand:${tint}` : ""} width={size} height={size} viewBox="-2 -2 28 28" fill="currentColor" role="img" aria-label={kind.title} data-kind={kind.brand}>
     <title>{kind.title}</title>
     <path d={b.path} />
   </svg>
@@ -25,6 +26,9 @@
     flex: none;
     display: block;
     transition: color var(--dur-fast) var(--ease-std);
+  }
+  .ki.tint.always {
+    color: var(--brand) !important;
   }
   span.ki {
     display: inline-flex;

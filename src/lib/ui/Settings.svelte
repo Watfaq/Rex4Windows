@@ -4,6 +4,7 @@
   import { onMount } from "svelte";
   import {
     settings,
+    defaults,
     setSetting,
     resetSettings,
     terminalFontFamily,
@@ -216,18 +217,39 @@
       <Toggle label="Closing the last tab ends the session" checked={settings["session.endWithLastTab"]} onchange={(v) => setSetting("session.endWithLastTab", v)} />
     {/snippet}
     {@render row("dismiss", "Closing the last tab ends the session", "Like Windows Terminal. Off: the session stays on the server, empty. Ctrl+Shift+T brings it back for a minute", lastTabCtl)}
+    {#snippet restoreCtl()}
+      <Segmented
+        label="After a restart"
+        value={settings["session.restore"]}
+        options={[
+          { value: "auto", label: "Restore" },
+          { value: "ask", label: "Ask" },
+          { value: "off", label: "Off" },
+        ]}
+        onchange={(v: "auto" | "ask" | "off") => setSetting("session.restore", v)}
+      />
+    {/snippet}
+    {@render row("history", "Tabs after a restart", "Restore: the tabs a reboot or server restart took come back by themselves (shells in their folders, Claude Code conversations resumed), with Undo for a few seconds. Ask: a notice offers it", restoreCtl)}
     {#snippet copySelCtl()}
       <Toggle label="Copy on select" checked={settings["terminal.copyOnSelect"]} onchange={(v) => setSetting("terminal.copyOnSelect", v)} />
     {/snippet}
     {@render row("copy", "Copy on select", "Selecting text copies it, like Windows Terminal's copyOnSelect", copySelCtl)}
     {#snippet rightCtl()}
-      <Toggle label="Right-click pastes" checked={settings["terminal.rightClickPaste"]} onchange={(v) => setSetting("terminal.rightClickPaste", v)} />
+      <Toggle label="Right-click pastes directly" checked={settings["terminal.rightClickPastes"]} onchange={(v) => setSetting("terminal.rightClickPastes", v)} />
     {/snippet}
-    {@render row("paste", "Right-click pastes", "Right-click copies a selection or pastes, instead of opening the menu", rightCtl)}
+    {@render row("paste", "Right-click pastes directly", "Off (usual): right-click opens the menu, Paste and Copy first. On: right-click copies a selection or pastes at once, and Shift+right-click opens the menu", rightCtl)}
     {#snippet multiCtl()}
       <Toggle label="Warn on multi-line paste" checked={settings["terminal.warnMultilinePaste"]} onchange={(v) => setSetting("terminal.warnMultilinePaste", v)} />
     {/snippet}
     {@render row("warning", "Ask before pasting several lines", "Each line may run as a command", multiCtl)}
+    {#snippet progTitleCtl()}
+      <Toggle label="Name tabs after the program's title" checked={settings["titles.fromProgram"]} onchange={(v) => setSetting("titles.fromProgram", v)} />
+    {/snippet}
+    {@render row("edit", "Name tabs and panes after the program's title", "Such as Claude Code's task summary, until you rename one yourself (rename to nothing: automatic again)", progTitleCtl)}
+    {#snippet sessTitleCtl()}
+      <Toggle label="Name sessions after their agent" checked={settings["titles.sessionFromAgent"]} onchange={(v) => setSetting("titles.sessionFromAgent", v)} />
+    {/snippet}
+    {@render row("agents", "Name sessions after their first agent", "Sessions still called what the server named them (such as quiet-meadow) show their agent's title", sessTitleCtl)}
 
     <div
       class="preview"
@@ -297,6 +319,61 @@
       />
     {/snippet}
     {@render row("keyboard", "Open project shortcut", "Click and press the keys · Backspace: back to Ctrl+Shift+O", openKeyCtl)}
+    {#snippet wtCtl()}
+      <Toggle label="New sessions use a worktree" checked={settings["projects.worktree"]} onchange={(v) => setSetting("projects.worktree", v)} />
+    {/snippet}
+    {@render row("branch", "New sessions use a worktree", "+ on a git project makes .claude/worktrees/<name> on a new branch, so the session can switch branches while the main checkout has changes. Shift+click: the other way", wtCtl)}
+    {#snippet agentCtl()}
+      <Toggle label="Group tabs agents open" checked={settings["tabs.groupAgent"]} onchange={(v) => setSetting("tabs.groupAgent", v)} />
+    {/snippet}
+    {@render row("agents", "Group tabs agents open", "Tabs an agent opened with rex run fold into an Agent tabs row in the sidebar and a chip at the end of the tab strip, each opening in place. A tab's menu can say otherwise for one tab", agentCtl)}
+  </div>
+
+  <h3>Shortcuts</h3>
+  <div class="group">
+    {#snippet keyCtl(name: "keys.inbox" | "keys.searchAll" | "keys.jump" | "keys.nextTab" | "keys.prevTab" | "keys.newTab" | "keys.closeTab" | "keys.duplicateTab" | "keys.renameTab" | "keys.moveTabLeft" | "keys.moveTabRight" | "keys.park", label: string)}
+      <input
+        class="text key"
+        readonly
+        value={settings[name] || defaults[name]}
+        aria-label={label}
+        data-key-setting={name}
+        onkeydown={(e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (["Control", "Shift", "Alt", "Meta"].includes(e.key)) return;
+          if (e.key === "Escape" || e.key === "Backspace") return setSetting(name, defaults[name]);
+          setSetting(name, keyOf(e));
+        }}
+      />
+    {/snippet}
+    {#snippet inboxKey()}{@render keyCtl("keys.inbox", "Agents: needs you shortcut")}{/snippet}
+    {#snippet searchKey()}{@render keyCtl("keys.searchAll", "Search all terminals shortcut")}{/snippet}
+    {#snippet jumpKey()}{@render keyCtl("keys.jump", "Jump to shortcut")}{/snippet}
+    {@render row("agents", "Agents: needs you", `The agent dashboard's Needs you tab: their output and quick replies · Backspace: back to ${defaults["keys.inbox"]}`, inboxKey)}
+    {@render row("search", "Search all terminals", `Every session on every server · Backspace: back to ${defaults["keys.searchAll"]}`, searchKey)}
+    {@render row("arrow-right", "Jump to…", `A session, tab or pane by name · Backspace: back to ${defaults["keys.jump"]}`, jumpKey)}
+    {#snippet nextKey()}{@render keyCtl("keys.nextTab", "Next tab shortcut")}{/snippet}
+    {#snippet prevKey()}{@render keyCtl("keys.prevTab", "Previous tab shortcut")}{/snippet}
+    {@render row("arrow-right", "Next tab", `Also Ctrl+PageDown; Ctrl+1…8 a tab by number, Ctrl+9 the last · Backspace: back to ${defaults["keys.nextTab"]}`, nextKey)}
+    {@render row("arrow-right", "Previous tab", `Also Ctrl+PageUp · Backspace: back to ${defaults["keys.prevTab"]}`, prevKey)}
+    {#each [["keys.newTab", "New tab", "add"], ["keys.closeTab", "Close tab (Ctrl+Shift+T reopens it)", "dismiss"], ["keys.duplicateTab", "Duplicate tab (same folder)", "copy"], ["keys.renameTab", "Rename tab (or double-click it)", "edit"], ["keys.moveTabLeft", "Move tab left", "arrow-left"], ["keys.moveTabRight", "Move tab right", "arrow-right"], ["keys.park", "Park pane in drawer (it keeps running; a one-pane tab goes whole)", "drawer"]] as const as [name, label, icon] (name)}
+      {#snippet tabKey()}{@render keyCtl(name, `${label} shortcut`)}{/snippet}
+      {@render row(icon, label, `Backspace: back to ${defaults[name]}`, tabKey)}
+    {/each}
+    {#snippet mruCtl()}
+      <Toggle label="Ctrl+Tab opens recent places" checked={settings["tabs.ctrlTab"] === "recent"} onchange={(v) => setSetting("tabs.ctrlTab", v ? "recent" : "order")} />
+    {/snippet}
+    {@render row("history", "Ctrl+Tab: recent places", "Instead of the next tab: a switcher over the places you were last, in every session", mruCtl)}
+    {#snippet hintsCtl()}
+      <span class="hint-ctl">
+        <input class="text num" type="number" min="200" max="3000" step="100" value={settings["hints.delay"]} aria-label="Delay in milliseconds" disabled={!settings["hints.show"]} onchange={(e) => setSetting("hints.delay", Math.min(3000, Math.max(200, +e.currentTarget.value || 600)))} />
+        <Toggle label="Show shortcut hints" checked={settings["hints.show"]} onchange={(v) => setSetting("hints.show", v)} />
+      </span>
+    {/snippet}
+    {#snippet keybarCtl()}<Toggle label="Show the key bar" checked={settings["keybar.show"]} onchange={(v) => setSetting("keybar.show", v)} />{/snippet}
+    {@render row("keyboard", "Key bar", "Buttons under the panes that send Enter, Esc, Tab, arrows, 1/2/3 and Ctrl+C to the focused pane, for answering Claude Code with the mouse", keybarCtl)}
+    {@render row("keyboard", "Show shortcuts while a modifier is held", "Hold Ctrl, Alt or Ctrl+Shift for a moment (milliseconds) to see the keys that go with them", hintsCtl)}
   </div>
 
   <h3>Startup</h3>
@@ -448,5 +525,13 @@
     50% {
       opacity: 0;
     }
+  }
+  .hint-ctl {
+    display: inline-flex;
+    align-items: center;
+    gap: 10px;
+  }
+  .hint-ctl .num {
+    width: 72px;
   }
 </style>

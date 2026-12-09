@@ -8,6 +8,7 @@
 //   stopBroadcast()                           off
 //   mirrorInput(server, session, block, item) called by TerminalPane for each input item
 import { invoke } from "@tauri-apps/api/core";
+import { secretInput } from "./inputGuard";
 
 export const broadcast = $state({
   server: null as string | null,
@@ -15,6 +16,10 @@ export const broadcast = $state({
   blocks: [] as string[],
   /** Items sent to other panes so far (for the self-test and the tooltip). */
   mirrored: 0,
+  /** The pane whose input is held back because it reads a password (not sent to the others). */
+  paused: null as string | null,
+  /** Items held back that way (self-test). */
+  held: 0,
 });
 
 export const broadcasting = () => broadcast.blocks.length > 0;
@@ -45,6 +50,7 @@ export function broadcastAll(server: string, session: string, blocks: string[]) 
 
 export function stopBroadcast() {
   broadcast.blocks = [];
+  broadcast.paused = null;
   broadcast.server = null;
   broadcast.session = null;
   invoke("rex_broadcast_stop").catch(() => {});
@@ -58,7 +64,7 @@ export function pruneBroadcast(server: string, session: string, existing: Set<st
 }
 
 type Item = { key: unknown } | { paste: string } | { write: string };
-type Batch = { server: string; session: string; targets: string[]; items: Item[] };
+type Batch = { server: string; session: string; source: string; targets: string[]; items: Item[] };
 const queue: Batch[] = [];
 let sending = false;
 
@@ -69,8 +75,8 @@ export function mirrorInput(server: string, session: string, block: string, item
   const targets = broadcast.blocks.filter((b) => b !== block);
   if (!targets.length) return;
   const last = queue[queue.length - 1];
-  if (last && last.server === server && last.session === session && last.targets.join() === targets.join()) last.items.push(item);
-  else queue.push({ server, session, targets, items: [item] });
+  if (last && last.server === server && last.session === session && last.source === block && last.targets.join() === targets.join()) last.items.push(item);
+  else queue.push({ server, session, source: block, targets, items: [item] });
   if (!sending) flush();
 }
 
@@ -78,6 +84,13 @@ async function flush() {
   sending = true;
   while (queue.length) {
     const b = queue.shift()!;
+    // A password typed in one pane never goes to the others.
+    if (await secretInput(b.server, b.session, b.source)) {
+      broadcast.paused = b.source;
+      broadcast.held += b.items.length;
+      continue;
+    }
+    if (broadcast.paused === b.source) broadcast.paused = null;
     try {
       const n = await invoke<number>("rex_broadcast_input", {
         server: b.server,

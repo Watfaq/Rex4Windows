@@ -14,7 +14,28 @@ import type { Template } from "$lib/g/templates.svelte";
 import { baseName, isInside, normPath, samePath } from "./paths";
 import { sessionDirs } from "./folders.svelte";
 
-export type ProjectHost = { server: string; path: string; session_id?: string };
+export type ProjectHost = {
+  server: string;
+  path: string;
+  /** The folder's first session. */
+  session_id?: string;
+  /** More sessions made in the project ("New session in project"). */
+  sessions?: string[];
+  /** The session used last: a click on the project goes back to it. */
+  lastSession?: string;
+  /** Sessions made in a worktree of their own (`.claude/worktrees/<name>`), with its branch. */
+  worktrees?: ProjectWorktree[];
+};
+export type ProjectWorktree = { session_id: string; path: string; branch: string; name: string };
+/** The worktree a session was made in, if any. */
+export function worktreeOf(server: string, session_id: string): { project: Project; host: ProjectHost; wt: ProjectWorktree } | null {
+  for (const project of projects.list)
+    for (const host of project.hosts) {
+      const wt = host.server === server ? host.worktrees?.find((w) => w.session_id === session_id) : undefined;
+      if (wt) return { project, host, wt };
+    }
+  return null;
+}
 export type Project = {
   id: string;
   name: string;
@@ -24,6 +45,8 @@ export type Project = {
   pinned?: boolean;
   /** ms since epoch. */
   lastOpened?: number;
+  /** Place in the sidebar when sorted by hand (drag). */
+  order?: number;
 };
 
 export const projects = $state<{ list: Project[]; loaded: boolean; path: string }>({ list: [], loaded: false, path: "" });
@@ -120,14 +143,74 @@ export function hostSession(host: ProjectHost, sessions: Session[]): Session | u
   return assignSessions(host.server, sessions).get(hostKey(host));
 }
 
-/** The project a session belongs to, if any. */
-export function projectOf(server: string, session_id: string, sessions: Session[]): { project: Project; host: ProjectHost } | null {
-  const a = assignSessions(server, sessions);
-  for (const project of projects.list)
-    for (const host of project.hosts) if (host.server === server && a.get(hostKey(host))?.session_id === session_id) return { project, host };
-  return null;
+/** `name-2`, `name-3`, … : sessions made in a project after its first. */
+const numbered = (label: string, base: string) => label === base || (label.startsWith(base + "-") && /^\d+$/.test(label.slice(base.length + 1)));
+
+/**
+ * All sessions of each project folder on a server: its first (assignSessions), then
+ * the ones made in it (`host.sessions`), labelled `<folder>-N`, or whose terminals all
+ * work in it (the deepest project folder holding them). The rest are "Other".
+ */
+export function assignAll(server: string, sessions: Session[], dirsOf: (session_id: string) => string[] = (sid) => sessionDirs(server, sid)): Map<string, Session[]> {
+  const first = assignSessions(server, sessions, dirsOf);
+  const hosts = projects.list.flatMap((p) => p.hosts).filter((h) => h.server === server);
+  const out = new Map<string, Session[]>();
+  const used = new Set<string>();
+  for (const h of hosts) {
+    const s = first.get(hostKey(h));
+    out.set(hostKey(h), s ? [s] : []);
+    if (s) used.add(s.session_id);
+  }
+  const add = (h: ProjectHost, s: Session) => {
+    if (used.has(s.session_id)) return;
+    out.get(hostKey(h))!.push(s);
+    used.add(s.session_id);
+  };
+  for (const h of hosts) for (const id of h.sessions ?? []) {
+    const s = sessions.find((x) => x.session_id === id);
+    if (s) add(h, s);
+  }
+  for (const h of hosts) for (const s of sessions) if (!used.has(s.session_id) && s.label && numbered(s.label, baseName(h.path)) && s.label !== baseName(h.path)) add(h, s);
+  for (const s of sessions) {
+    if (used.has(s.session_id)) continue;
+    const dirs = dirsOf(s.session_id);
+    if (!dirs.length) continue;
+    let best: { h: ProjectHost; depth: number } | null = null;
+    for (const h of hosts) {
+      if (!dirs.every((d) => isInside(d, h.path))) continue;
+      const depth = normPath(h.path).length;
+      if (!best || depth > best.depth) best = { h, depth };
+    }
+    if (best) add(best.h, s);
+  }
+  return out;
 }
 
+/** A host's sessions, its first one first (see assignAll). */
+export function hostSessions(host: ProjectHost, sessions: Session[]): Session[] {
+  return assignAll(host.server, sessions).get(hostKey(host)) ?? [];
+}
+
+/** The session a click on the host opens: the one used last, else its first. */
+export function hostCurrent(host: ProjectHost, sessions: Session[]): Session | undefined {
+  const all = hostSessions(host, sessions);
+  return all.find((s) => s.session_id === host.lastSession) ?? all[0];
+}
+
+/** A label for one more session in a folder: `name-2`, `name-3`, … (the first free one). */
+export function nextLabel(host: ProjectHost, sessions: Session[]): string {
+  const base = baseName(host.path);
+  const taken = new Set(sessions.map((s) => s.label));
+  for (let n = 2; ; n++) if (!taken.has(`${base}-${n}`)) return `${base}-${n}`;
+}
+
+/** The project a session belongs to, if any. */
+export function projectOf(server: string, session_id: string, sessions: Session[]): { project: Project; host: ProjectHost } | null {
+  const a = assignAll(server, sessions);
+  for (const project of projects.list)
+    for (const host of project.hosts) if (host.server === server && a.get(hostKey(host))?.some((s) => s.session_id === session_id)) return { project, host };
+  return null;
+}
 export async function renameProject(id: string, name: string) {
   const p = projects.list.find((x) => x.id === id);
   if (!p || !name.trim()) return;
@@ -149,9 +232,27 @@ export async function togglePin(id: string) {
   await saveProjects();
 }
 
-/** Pinned first, then most recently opened, then by name. */
-export function sortedProjects(list: Project[] = projects.list): Project[] {
-  return [...list].sort((a, b) => +!!b.pinned - +!!a.pinned || (b.lastOpened ?? 0) - (a.lastOpened ?? 0) || a.name.localeCompare(b.name));
+/** Pinned first; then in the order set by hand (projects never set fall back to their name), or with ecent most recently opened first. */
+export function sortedProjects(list: Project[] = projects.list, recent = false): Project[] {
+  const byHand = (a: Project, b: Project) => (a.order ?? Infinity) - (b.order ?? Infinity) || 0;
+  return [...list].sort(
+    (a, b) =>
+      +!!b.pinned - +!!a.pinned ||
+      (recent ? (b.lastOpened ?? 0) - (a.lastOpened ?? 0) : byHand(a, b)) ||
+      a.name.localeCompare(b.name, undefined, { sensitivity: "base" }),
+  );
+}
+
+/** Put id before efore (or last), numbering every project in the order shown. */
+export async function moveProject(id: string, before: string | null, recent = false) {
+  const order = sortedProjects(projects.list, recent).map((p) => p.id).filter((x) => x !== id);
+  const at = before ? order.indexOf(before) : -1;
+  order.splice(at < 0 ? order.length : at, 0, id);
+  order.forEach((pid, i) => {
+    const p = projects.list.find((x) => x.id === pid);
+    if (p) p.order = i;
+  });
+  await saveProjects();
 }
 
 /** Folders opened before, most recent first (for "Open project…"). */

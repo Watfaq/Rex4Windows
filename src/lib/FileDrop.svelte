@@ -85,17 +85,27 @@
       return { pasted: text };
     }
     try {
-      const [pwd, ver] = await Promise.all([
-        rex
-          .call(t.server, "com.superlogical.terminal.pwd", { session_id: t.session_id, block_id: t.block_id, args: {} })
-          .catch(() => null),
+      const blockArgs = { session_id: t.session_id, block_id: t.block_id, args: {} };
+      const [pwd, ver, proc] = await Promise.all([
+        rex.call(t.server, "com.superlogical.terminal.pwd", blockArgs).catch(() => null),
         rex.call(t.server, "server.version").catch(() => null),
+        tmp ? rex.call(t.server, "com.superlogical.terminal.process", blockArgs).catch(() => null) : null,
       ]);
       const windows = String(ver?.platform ?? "").startsWith("windows");
-      const dir = tmp && !windows ? "/tmp" : ((window as any).__rexDropDir ?? pwdToPath(pwd?.pwd) ?? "~");
+      const to = { server: t.server, session: t.session_id };
+      if (tmp && !windows) {
+        // Pasted pictures go to /tmp. The server keeps 2 GiB free on the disk it
+        // writes to, so a small /tmp (a tmpfs) refuses even a tiny picture: then
+        // they go to a rex4w-paste folder in the user's cache folder instead.
+        const remote = await uploadPasted(t.server, to, paths, proc?.home ?? (window as any).__rexPasteHome);
+        await paste(remote);
+        say(`Uploaded to ${label(t.server)}`);
+        return { uploaded: remote, pasted: remote };
+      }
+      const dir = (window as any).__rexDropDir ?? pwdToPath(pwd?.pwd) ?? "~";
       const destDir = dir.replace(/[\\/]+$/, "") + "/";
       say(`Uploading ${paths.length} file(s) to ${label(t.server)}:${destDir}…`, 0);
-      await tools.copy(`drop-${Date.now()}`, { server: null, session: null }, paths, { server: t.server, session: t.session_id }, destDir, true);
+      await tools.copy(`drop-${Date.now()}`, { server: null, session: null }, paths, to, destDir, true);
       // On a Windows server, paste C:\x rather than the /C:/x form rex cp takes.
       const native = (p: string) => (windows && /^\/[A-Za-z]:\//.test(p) ? p.slice(1).replace(/\//g, "\\") : p);
       const remote = paths.map((p) => shellQuote(native(destDir + baseName(p)), windows)).join(" ");
@@ -106,6 +116,37 @@
       say(`Upload failed: ${e}`, 10000);
       return { error: `${e}` };
     }
+  }
+
+  /** Where pasted pictures go on a Unix server, in order: /tmp, then (when the
+   * server refuses it, such as for lack of room) a rex4w-paste folder under these. */
+  const PASTE_FALLBACKS = ["~/.cache/", "~/Library/Caches/", "~/"];
+
+  /** Upload pasted pictures to a Unix server; returns their paths there, quoted, space-separated. */
+  async function uploadPasted(server: string, to: { server: string; session: string }, paths: string[], home: string | undefined) {
+    const quoted = (dir: string) => paths.map((p) => shellQuote(`${dir}/${baseName(p)}`, false)).join(" ");
+    const first = (window as any).__rexPasteFirst ?? "/tmp/";
+    say(`Uploading ${paths.length} file(s) to ${label(server)}:${first}…`, 0);
+    let firstErr: unknown;
+    try {
+      await tools.copy(`paste-${Date.now()}`, { server: null, session: null }, paths, to, first, true);
+      return quoted(first.replace(/\/+$/, ""));
+    } catch (e) {
+      firstErr = e;
+    }
+    // Copy them as one rex4w-paste folder: the copy creates it, or adds to it.
+    const staged = await invoke<string>("clipboard_stage_upload", { paths });
+    const abs = (d: string) => (d.startsWith("~/") && home ? `${home.replace(/\/+$/, "")}/${d.slice(2)}` : d).replace(/\/+$/, "");
+    for (const parent of PASTE_FALLBACKS) {
+      say(`${first} is refused, uploading to ${label(server)}:${parent}rex4w-paste/…`, 0);
+      try {
+        await tools.copy(`paste-${Date.now()}`, { server: null, session: null }, [staged], to, parent, true);
+        return quoted(`${abs(parent)}/rex4w-paste`);
+      } catch {
+        // Not there (no ~/.cache on a Mac), or refused too: the next one.
+      }
+    }
+    throw firstErr;
   }
 
   onMount(() => {
