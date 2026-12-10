@@ -56,13 +56,18 @@ class AgentStore {
     if (!this.wants(srv)) return;
     const key = `${srv.id}|${session}`;
     if (this.of(srv.id, session)?.running) return;
-    const other = await this.othersAgent(srv.id, session, me);
+    // Remembered even when another client's forward is there, so that revive() looks again
+    // (that forward may end, or turn out to be one whose agent is gone).
+    this.remember(key, true);
+    let other = await this.othersAgent(srv.id, session, me);
+    // It may be a forward whose agent is gone (left behind by this PC stopping without closing
+    // ssh): end those, then look again.
+    if (other && (await invoke<number>("agent_forward_reap", { server: srv.id, session }).catch(() => 0)) > 0) other = await this.othersAgent(srv.id, session, me);
     if (other) {
       this.skipped[key] = other;
       return;
     }
     delete this.skipped[key];
-    this.remember(key, true);
     try {
       await invoke<ForwardState>("agent_forward", { server: srv.id, session });
     } catch (e) {

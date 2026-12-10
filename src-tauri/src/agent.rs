@@ -466,11 +466,55 @@ pub fn agent_stdio(pipe: &str) -> i32 {
 
 const FIND_REX: &str = r#"R=$(command -v rex 2>/dev/null); for c in "$HOME/.local/bin/rex" /usr/local/bin/rex /opt/homebrew/bin/rex "/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" "$HOME/Applications/Rex.app/Contents/Helpers/Rex Server.rex/Contents/MacOS/rex" /Applications/Rex.app/Contents/MacOS/rex; do [ -n "$R" ] && break; [ -x "$c" ] && R=$c; done; [ -n "$R" ] || { echo "rex not found" >&2; exit 127; }"#;
 
-fn forward_script(session: &str) -> String {
-    let s: String = session.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')).collect();
+fn session_arg(session: &str) -> String {
+    session.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ':' | '-' | '_' | '.')).collect()
+}
+
+/// Ends this user's `rex forward ssh-agent` processes for the session whose agent socket is
+/// gone. When this PC stops without closing its ssh connections (a hard reset, a hang at
+/// shutdown), sshd on the server may never notice, and the forward it ran outlives its
+/// agent: Rex keeps it as the session's agent forward, every terminal there gets
+/// "Connection refused", and it looks like another client's live forward.
+fn reap_script(session: &str) -> String {
+    let s = session_arg(session);
     format!(
-        r#"{FIND_REX}; [ -n "${{SSH_AUTH_SOCK:-}}" ] || {{ echo "ssh didn't forward an agent: is one running on this PC?" >&2; exit 3; }}; exec "$R" forward ssh-agent --agent "$SSH_AUTH_SOCK" -s '{s}'"#
+        r#"for p in $(pgrep -u "$(id -u)" -f "forward ssh-agent [-]-agent .* -s {s}" 2>/dev/null); do [ "$p" = "$$" ] && continue; a=$(ps -o command= -p "$p" 2>/dev/null | sed -n 's/.*--agent \([^ ]*\) -s .*/\1/p'); [ -n "$a" ] && [ ! -S "$a" ] && kill "$p" 2>/dev/null && echo "reaped $p"; done; true"#
     )
+}
+
+fn forward_script(session: &str) -> String {
+    let s = session_arg(session);
+    let reap = reap_script(session);
+    format!(
+        r#"{FIND_REX}; [ -n "${{SSH_AUTH_SOCK:-}}" ] || {{ echo "ssh didn't forward an agent: is one running on this PC?" >&2; exit 3; }}; {reap} >/dev/null; exec "$R" forward ssh-agent --agent "$SSH_AUTH_SOCK" -s '{s}'"#
+    )
+}
+
+/// Ends the session's agent forwards on an ssh:// server whose agent is gone (see
+/// `reap_script`); returns how many. Called before a forward that seems to be another
+/// client's live one is left alone.
+#[tauri::command]
+pub async fn agent_forward_reap(state: State<'_, AppState>, server: String, session: String) -> CmdResult<u32> {
+    if crate::shutting_down() {
+        return Err("Windows is shutting down".into());
+    }
+    let s = state.server(&server)?;
+    let dest = match crate::discovery::parse_address(&s.address) {
+        Ok(crate::discovery::Address::Ssh(d)) => d,
+        _ => return Ok(0),
+    };
+    let mut cmd = tokio::process::Command::new("ssh");
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ClearAllForwardings=yes", "-o", "ForwardAgent=no", "-o", "ConnectTimeout=10"])
+        .args(["--", &dest, &reap_script(&session)])
+        .stdin(Stdio::null())
+        .kill_on_drop(true);
+    let out = tokio::time::timeout(std::time::Duration::from_secs(20), cmd.output())
+        .await
+        .map_err(|_| "timed out".to_string())?
+        .map_err(|e| format!("could not start ssh: {e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).lines().filter(|l| l.starts_with("reaped ")).count() as u32)
 }
 
 #[derive(Serialize)]

@@ -27,7 +27,8 @@ terminals you leave running on a server are one click away from a Windows deskto
 ## Features
 
 - **Tabs in the title bar, splits, zoom.** Rename tabs and panes by double-clicking, drag panes
-  between tabs and sessions, Ctrl+Tab through recent places.
+  between tabs and sessions, Ctrl+Tab through recent places. Move a tab to another session on the
+  same server, programs still running: drag it onto the session in the sidebar or use its menu.
 - **Several servers at once.** This PC (named pipe), WSL distros, `ssh://user@host` (key login,
   the same way the `rex` CLI does it) and `http(s)://host:port`, each with its own sessions in
   the sidebar.
@@ -72,7 +73,8 @@ terminals you leave running on a server are one click away from a Windows deskto
 - **Your SSH keys everywhere.** Terminals use this PC's SSH agent (1Password, Windows OpenSSH), on
   This PC, inside WSL tabs (a socket in the distro) and, forwarded per session, on SSH servers,
   so `git push` just works. Splitting a WSL pane opens the same distro. The WSL agent socket and
-  the forwards come back by themselves after a restart or a dropped connection.
+  the forwards come back by themselves after a restart or a dropped connection, also when a hard
+  reset left a dead forward behind on the server.
 - **Icons that tell you where you are**: the OS of each server, and the program or coding agent
   in each session, tab and pane.
 - **Undo close.** Ctrl+Shift+T brings back a closed pane, tab or session for about a minute.
@@ -86,7 +88,8 @@ terminals you leave running on a server are one click away from a Windows deskto
 - **Files and ports.** Browse a remote pane's folder, upload by dropping files, download with a
   click; see the ports a session listens on and open or forward them.
 - **Workspace templates**, **Program Resume** rules, a **server panel** (status, forwards, hosts,
-  pairing, logs).
+  pairing, logs), and a reminder when a newer Rex is out than a server runs, with the command to
+  update it.
 - **Clipboard like Windows Terminal**: Ctrl+C copies a selection (else interrupts), Ctrl+V pastes,
   Ctrl+Shift+C/V and Ctrl/Shift+Insert, right-click menu, a confirmation for multi-line pastes. Paste a screenshot or files copied in
   Explorer and their paths go in (as WSL sees them, or uploaded to a remote server), handy for

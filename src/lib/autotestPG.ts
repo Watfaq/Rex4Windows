@@ -157,6 +157,54 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     newTabRow?.click();
     await until(() => (c.view()?.windows?.length ?? 0) === nTabs + 1, 8000);
     check(r, "…which adds a tab to that session", (c.view()?.windows?.length ?? 0) === nTabs + 1 && c.current()?.session_id === sid2, c.view()?.windows?.length);
+    // Move to session (the tab row's menu): the tab goes, running, to the other session on the server.
+    {
+      // The project's other session (its row is in the open project's list).
+      const other = (c.sessions()[S] ?? []).find((s) => s.session_id !== sid2 && s.label === "p-alpha");
+      const movW = c.view()?.windows?.[nTabs]?.window_id;
+      ctx(srow2().querySelector(`.tabs-list [data-window="${movW}"]`));
+      const mm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="Tab"]'), 3000);
+      const target = [...(mm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === (other?.label || other?.session_id.slice(0, 8)));
+      check(r, "tab row menu: Move to session lists the other session", !!mm?.textContent?.includes("Move to session") && !!target && ![...(mm?.querySelectorAll("[role=menuitem]") ?? [])].some((x) => x.textContent?.trim() === "p-alpha-2"), mm?.textContent);
+      target?.click();
+      await until(() => !c.view()?.windows?.some((w) => w.window_id === movW), 8000);
+      const there = other ? await rex.call<any>(S, "session.view", { session_id: other.session_id }).catch(() => null) : null;
+      check(r, "…which moves the tab there", !c.view()?.windows?.some((w) => w.window_id === movW) && !!there?.windows?.some((w: any) => w.window_id === movW), there?.windows?.map((w: any) => w.window_id));
+      // Drag and drop with the pointer: a tab on the tab strip onto the other session's row, then a
+      // sidebar tab row back; the row under the pointer is marked while dragging.
+      if (other) {
+        const pt = (el: Element | null | undefined) => {
+          const b = el?.getBoundingClientRect();
+          return { x: (b?.left ?? 0) + Math.min(40, (b?.width ?? 0) / 2), y: (b?.top ?? 0) + Math.min(10, (b?.height ?? 0) / 2) };
+        };
+        const pdrag = async (from: Element | null | undefined, to: Element | null | undefined) => {
+          const a = pt(from), z = pt(to);
+          from?.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: a.x, clientY: a.y, pointerId: 1, isPrimary: true }));
+          for (let i = 1; i <= 6; i++)
+            window.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, buttons: 1, clientX: a.x + ((z.x - a.x) * i) / 6, clientY: a.y + ((z.y - a.y) * i) / 6, pointerId: 1, isPrimary: true }));
+          await tick();
+          // The innermost drop target under the pointer is the marked one (here the session row).
+          const marked = document.querySelector<HTMLElement>(".rex-drop-over")?.dataset.id ?? null;
+          window.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, button: 0, clientX: z.x, clientY: z.y, pointerId: 1, isPrimary: true }));
+          return marked;
+        };
+        const otherRow = () => document.querySelector<HTMLElement>(`[data-session-row="${other.session_id}"] .one`);
+        const stripW = c.view()?.windows?.[c.view()!.windows!.length - 1]?.window_id;
+        const marked = await pdrag(document.querySelector(`.tab[data-id="${stripW}"]`), otherRow());
+        await until(() => !c.view()?.windows?.some((w) => w.window_id === stripW), 8000);
+        const there2 = await rex.call<any>(S, "session.view", { session_id: other.session_id }).catch(() => null);
+        check(r, "drag a tab onto another session's row: moved there", !c.view()?.windows?.some((w) => w.window_id === stripW) && !!there2?.windows?.some((w: any) => w.window_id === stripW), { marked });
+        check(r, "…the row under the pointer is marked", marked === other.session_id, marked);
+        check(r, "…and nothing is marked after", !document.querySelector(".rex-drop-over"));
+        // Back, from the other session's tab rows in the sidebar.
+        const oc = document.querySelector<HTMLElement>(`[data-session-row="${other.session_id}"] > .chev`);
+        if (oc && oc.getAttribute("aria-expanded") !== "true") oc.click();
+        const back = await until(() => document.querySelector(`[data-session-row="${other.session_id}"] .tabs-list [data-window="${stripW}"]`), 8000);
+        await pdrag(back, srow2().querySelector(".one"));
+        await until(() => c.view()?.windows?.some((w) => w.window_id === stripW), 8000);
+        check(r, "drag a sidebar tab row onto another session: moved there", !!back && !!c.view()?.windows?.some((w) => w.window_id === stripW));
+      }
+    }
 
     // Clicking the project goes back to the session used last in it.
     row("p-beta")!.querySelector<HTMLElement>("button.prow")!.click();

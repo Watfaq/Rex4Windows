@@ -17,7 +17,8 @@ import { leaves } from "./rex";
 import { copies } from "./termclip";
 import { restore, resumeDir, panesOf, missingWindows, type SNode } from "./restore.svelte";
 import { tabOrigin } from "./tabOrigin.svelte";
-import { toasts } from "./notify.svelte";
+import { toasts, dismiss } from "./notify.svelte";
+import { rexUpdates, parseManifest, cmpVersion, upgradeHow } from "./rexUpdates.svelte";
 import { claude } from "./usage/claude.svelte";
 
 export type CtxE = {
@@ -37,6 +38,9 @@ export type CtxE = {
   split?: (direction: "horizontal" | "vertical", options?: Record<string, unknown>) => Promise<unknown>;
   wslShell?: (distro: string) => Record<string, unknown>;
   distros?: () => string[];
+  servers?: () => { id: string; label?: string; status?: string }[];
+  openPanel?: (server: string | null, tab?: string) => unknown;
+  panelServer?: () => string | null;
 };
 
 type Out = Record<string, unknown>;
@@ -584,6 +588,48 @@ async function restoreKept(c: CtxE, out: Out) {
 }
 
 // Tabs an agent opened: folded into a chip at the end of the tab strip, opened in place.
+/** e-updates: the Rex update reminder, from made-up manifests (no network, no OS notification). */
+async function rexUpdatesTest(c: CtxE, out: Out) {
+  const r: Out = { checks: {} };
+  out.updates = r;
+  const ck = (name: string, ok: boolean, detail?: unknown) => (((r.checks as any)[name] = ok), detail !== undefined && ((r as any)[name] = detail));
+  const manifest = (v: string) => ({
+    Data: { PackageIdentifier: "Superlogical.RexServer", Versions: [{ PackageVersion: "1.0.1", Installers: [{ InstallerUrl: "https://x/download/rex/stable/aaaaaaaa/rex.zip" }] }, { PackageVersion: v, Installers: [{ InstallerUrl: "https://x/download/rex/stable/0123456789abcdef/rex-windows-amd64.zip" }] }] },
+  });
+  const srv = (c.servers?.() ?? []).filter((s) => s.id === c.server);
+  const ours = () => toasts.filter((t: any) => t.key === "rex-update");
+  const clear = () => ours().forEach((t: any) => dismiss(t.id));
+  localStorage.removeItem("rex4w.rexUpdateNotified");
+  clear();
+  ck("parse: newest version and its commit", JSON.stringify(parseManifest(manifest("99.0.0"))) === JSON.stringify({ version: "99.0.0", commit: "0123456789abcdef" }));
+  ck("version order", cmpVersion("1.0.10", "1.0.9") === 1 && cmpVersion("1.0.1", "1.0.1") === 0 && cmpVersion("1.0", "1.0.1") === -1);
+  await rexUpdates.check(srv, { force: true, manifest: manifest("99.0.0"), onshow: (id) => c.openPanel?.(id) });
+  const u = rexUpdates.forServer(c.server);
+  ck("behind: update found for the server", u?.latest.version === "99.0.0" && !!u.current, u);
+  ck("…with the command for its system", u?.command === "winget upgrade Superlogical.RexServer --source rex", u?.command);
+  ck("one notice", ours().length === 1, ours().map((t: any) => t.text));
+  ours()[0]?.action?.run();
+  await until(() => !!document.querySelector("[data-rex-update='99.0.0'] [data-rex-update-cmd]"), 8000);
+  ck("server panel shows it with the command", document.querySelector("[data-rex-update-cmd]")?.textContent === "winget upgrade Superlogical.RexServer --source rex" && c.panelServer?.() === c.server);
+  c.openPanel?.(null);
+  clear();
+  await rexUpdates.check(srv, { force: true, manifest: manifest("99.0.0") });
+  ck("same version: no second notice", ours().length === 0);
+  await rexUpdates.check(srv, { force: true, manifest: { nonsense: true } });
+  ck("bad manifest: kept the last one, silent", rexUpdates.latest?.version === "99.0.0" && ours().length === 0);
+  setSetting("updates.rex", false);
+  await rexUpdates.check(srv, { force: true, manifest: manifest("99.1.0") });
+  ck("setting off: nothing shown", !rexUpdates.forServer(c.server) && ours().length === 0);
+  setSetting("updates.rex", true);
+  const cur = rexUpdates.versions[c.server]?.rex_version ?? "1.0.1";
+  await rexUpdates.check(srv, { force: true, manifest: manifest(cur) });
+  ck("up to date: no update", !rexUpdates.forServer(c.server) && ours().length === 0);
+  ck("how-to per system", upgradeHow("linux_amd64").command?.includes("apt") === true && upgradeHow("darwin_arm64").command === null && upgradeHow("windows_amd64").command?.startsWith("winget") === true);
+  localStorage.removeItem("rex4w.rexLatest");
+  localStorage.removeItem("rex4w.rexUpdateNotified");
+  r.pass = Object.values(r.checks as any).every(Boolean);
+}
+
 async function agentTabs(c: CtxE, out: Out) {
   const r: Record<string, unknown> = {};
   out.agentTabs = r;
@@ -647,6 +693,7 @@ export async function autotestE(name: string, out: Out, c: CtxE) {
   if (want("restore")) await restoreTest(c, out).catch((e) => (out.restoreError = `${e}`));
   if (want("restore")) await restoreKept(c, out).catch((e) => (out.restoreKeptError = `${e}`));
   if (want("agenttabs")) await agentTabs(c, out).catch((e) => (out.agentTabsError = `${e}`));
+  if (want("updates")) await rexUpdatesTest(c, out).catch((e) => (out.updatesError = `${e}`));
   // Uses the real clipboard: only when asked for by name.
   if (name === "e-copy") await copyTest(c, out).catch((e) => (out.copyError = `${e}`));
   const parts = ["titles", "theme", "dash", "clients", "kinds", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);

@@ -544,6 +544,7 @@ pub fn run() {
             agent::agent_local_env,
             agent::agent_forward,
             agent::agent_forward_stop,
+            agent::agent_forward_reap,
             agent::agent_status,
             clip::clipboard_read,
             clip::clipboard_write,

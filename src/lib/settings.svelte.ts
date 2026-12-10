@@ -98,6 +98,8 @@ export type Settings = {
   /** Ctrl+Tab: "order" steps through the tabs as shown; "recent" opens the recent-places switcher. */
   "tabs.ctrlTab": "order" | "recent";
   "tabs.groupAgent": boolean;
+  /** Daily check for a newer Rex than the connected servers run (a notice and the server panel). */
+  "updates.rex": boolean;
 };
 
 export const DEFAULT_TERMINAL_FONT = '"Cascadia Mono", "Cascadia Code"';
@@ -160,6 +162,7 @@ export const defaults: Settings = {
   "keys.park": "Ctrl+Shift+K",
   "tabs.ctrlTab": "order",
   "tabs.groupAgent": true,
+  "updates.rex": true,
 };
 
 export const settings: Settings = $state({ ...defaults });

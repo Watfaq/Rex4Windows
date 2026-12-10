@@ -23,7 +23,8 @@
   import PaneHeader from "$lib/PaneHeader.svelte";
   import MruSwitcher, { type Place } from "$lib/MruSwitcher.svelte";
   import { drag, startDrag, type DragItem, type DropTarget } from "$lib/drag.svelte";
-  import { Moves, blocksOf } from "$lib/moves";
+  import { Moves, blocksOf, moveToSessionItems } from "$lib/moves";
+  import { rexUpdates } from "$lib/rexUpdates.svelte";
   import { autotestA } from "$lib/autotest-a";
   import { autotestH } from "$lib/autotest-h";
   import CommandPalette, { type ClientAction } from "$lib/CommandPalette.svelte";
@@ -1041,6 +1042,7 @@
       const srvInfo = servers.find((x) => x.id === p.server);
       // Tabs lost in a restart of the server: offer them back. (Self-tests check it themselves.)
       if (!inAutotest) restore.check(p.server).catch(() => {});
+      if (!inAutotest) rexUpdates.check(servers.filter((x) => x.id === p.server), { onshow: (id) => openPanel(id) }).catch(() => {});
       if (srvInfo) agent.revive(srvInfo, (sessions[p.server] ?? []).map((s) => s.session_id), clientIds[p.server]);
       if (p.resumed === false) progs.loadServer(p.server, (sessions[p.server] ?? []).map((s) => s.session_id));
       if (p.resumed === false && current?.server === p.server) {
@@ -1105,6 +1107,7 @@
         clientId: () => clientIds.local ?? "", panes: () => panes, act, sleep, refreshSessions, openSession,
         openDash: () => (dashOpen = true), dashOpen: () => dashOpen,
         split, wslShell, distros: () => distros.map((d) => d.name),
+        servers: () => servers, openPanel, panelServer: () => panel?.server ?? null,
       }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
@@ -1393,6 +1396,10 @@
     const pruneTimer = setInterval(() => {
       if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.prune(s.id).catch(() => {});
     }, 10_000);
+    // Rex server updates: the newest release is read at most once a day.
+    const updTimer = setInterval(() => {
+      if (!inAutotest) rexUpdates.check(servers, { onshow: (id) => openPanel(id) }).catch(() => {});
+    }, 6 * 3600_000);
     // Agent forwards that ended (ssh dropped) come back.
     const agentTimer = setInterval(() => {
       for (const s of servers) if (s.status === "connected") agent.revive(s, (sessions[s.id] ?? []).map((x) => x.session_id), clientIds[s.id]);
@@ -1474,6 +1481,7 @@
     })();
     return () => {
       clearInterval(agentTimer);
+      clearInterval(updTimer);
       clearInterval(pruneTimer);
       clearInterval(snapTimer);
       window.removeEventListener("rex-new-tab", onNewTab);
@@ -1719,6 +1727,7 @@
                   "sep",
                   { label: "Move left", icon: "arrow-left", keys: settings["keys.moveTabLeft"], disabled: at <= 0, run: () => moveTab(w, -1) },
                   { label: "Move right", icon: "arrow-right", keys: settings["keys.moveTabRight"], disabled: at >= ws.length - 1, run: () => moveTab(w, 1) },
+                  ...moveToSessionItems(sessions[current!.server], current!.session_id, (to) => move((m) => m.windowToSession(w.window_id, to))),
                   "sep",
                   { label: "Close", icon: "dismiss", keys: settings["keys.closeTab"], run: () => closeTab(w) },
                   { label: "Close others", icon: "dismiss", disabled: ws.length < 2, run: () => closeOthers(w) },
@@ -2512,9 +2521,11 @@
     padding: 2px 8px;
     font-size: 12px;
   }
-  :global(body.rex-dragging [data-drop]:hover) {
+  :global(body.rex-dragging .rex-drop-over) {
     outline: 2px dashed var(--accent);
     outline-offset: -2px;
+    background: color-mix(in srgb, var(--accent) 12%, transparent);
+    border-radius: var(--r-md);
   }
   :global(body.rex-dragging) {
     cursor: grabbing;

@@ -14,6 +14,14 @@ export function startDrag(e: PointerEvent, item: DragItem, ondrop: (item: DragIt
   const x0 = e.clientX,
     y0 = e.clientY;
   let started = false;
+  // The drop target under the pointer is marked (.rex-drop-over), the innermost one only.
+  let over: HTMLElement | null = null;
+  const mark = (el: HTMLElement | null) => {
+    if (el === over) return;
+    over?.classList.remove("rex-drop-over");
+    over = el;
+    over?.classList.add("rex-drop-over");
+  };
   const move = (m: PointerEvent) => {
     if (!started && Math.hypot(m.clientX - x0, m.clientY - y0) < 6) return;
     if (!started) {
@@ -23,11 +31,13 @@ export function startDrag(e: PointerEvent, item: DragItem, ondrop: (item: DragIt
     }
     drag.x = m.clientX;
     drag.y = m.clientY;
+    mark(document.elementFromPoint(m.clientX, m.clientY)?.closest<HTMLElement>("[data-drop]") ?? null);
   };
   const up = (u: PointerEvent) => {
     window.removeEventListener("pointermove", move, true);
     window.removeEventListener("pointerup", up, true);
     if (!started) return;
+    mark(null);
     drag.item = null;
     document.body.classList.remove("rex-dragging");
     // The click that follows a drag isn't a click.

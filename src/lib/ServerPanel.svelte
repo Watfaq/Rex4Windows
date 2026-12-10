@@ -6,6 +6,7 @@
   import { openUrl } from "@tauri-apps/plugin-opener";
   import { rex, type ServerInfo, type Session } from "$lib/rex";
   import { agent } from "$lib/agent.svelte";
+  import { rexUpdates } from "$lib/rexUpdates.svelte";
   import { settings, setSetting } from "$lib/settings.svelte";
   import {
     tools,
@@ -448,6 +449,17 @@
           <table class="kv">
             <tbody>
               <tr><th>Version</th><td>{version.rex_version} ({version.platform}, API {version.api_revision}{version.commit ? `, ${version.commit.slice(0, 8)}` : ""})</td></tr>
+              {#if rexUpdates.forServer(id)}
+                {@const u = rexUpdates.forServer(id)!}
+                <tr data-rex-update={u.latest.version}>
+                  <th>Update</th>
+                  <td>
+                    <strong>Rex {u.latest.version} is available</strong> (this server runs {u.current}).
+                    {#if u.command}<div class="upd"><code class="mono" data-rex-update-cmd>{u.command}</code><button onclick={() => clip.write(u.command!)}>Copy</button></div>{/if}
+                    <div class="dim">{u.note}</div>
+                  </td>
+                </tr>
+              {/if}
               {#if status}
                 <tr><th>PID</th><td>{status.pid}</td></tr>
                 <tr><th>Started</th><td>{fmtTime(status.started_at)}</td></tr>
@@ -1150,5 +1162,14 @@
     display: inline-flex;
     align-items: center;
     gap: var(--sp-3);
+  }
+  .upd {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-3);
+    margin: var(--sp-2) 0;
+  }
+  .upd code {
+    user-select: all;
   }
 </style>

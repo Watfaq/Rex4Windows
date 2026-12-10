@@ -5,6 +5,18 @@
 // a window of its own, then moving that window.
 import { rex, leaves, SHELL, type View, type Win } from "./rex";
 
+/** A tab menu's "Move to session" items: the other sessions on the same server (Rex moves a
+ * window, its programs still running, only within a server: `session.transfer_window`). */
+export function moveToSessionItems(
+  sessions: { session_id: string; label?: string | null }[] | undefined,
+  from: string,
+  run: (to: string) => unknown,
+): ({ header: string } | { label: string; icon: "window"; run: () => unknown })[] {
+  const others = (sessions ?? []).filter((s) => s.session_id !== from);
+  if (!others.length) return [];
+  return [{ header: "Move to session" }, ...others.map((s) => ({ label: s.label || s.session_id.slice(0, 8), icon: "window" as const, run: () => run(s.session_id) }))];
+}
+
 export function windowOf(view: View | null, block: string): Win | undefined {
   return view?.windows?.find((w) => w.layers.some((l) => (l.blocks ?? []).some((b) => b.block_id === block)));
 }

@@ -19,7 +19,8 @@
   import { settings, setSetting } from "$lib/settings.svelte";
   import { wslFromUnc } from "./paths";
   import { status as progs, worst, type ProgState } from "$lib/status.svelte";
-  import { blocksOf } from "$lib/moves";
+  import { blocksOf, moveToSessionItems } from "$lib/moves";
+  import { startDrag } from "$lib/drag.svelte";
   import { procs, windowTitle } from "$lib/procinfo.svelte";
   import { tabOrigin } from "$lib/tabOrigin.svelte";
   import { projects, sortedProjects, hostSessions, hostCurrent, moveProject, renameProject, removeProject, togglePin, type Project, type ProjectHost } from "./registry.svelte";
@@ -182,7 +183,7 @@
     {#each list as s (s.session_id)}
       {@const k = sKey(h.server, s.session_id)}
       {@const v = expanded.has(k) ? viewOf(h.server, s.session_id) : null}
-      <li class="srow" data-session-row={s.session_id}>
+      <li class="srow" data-session-row={s.session_id} data-drop="session" data-id={s.session_id} data-server={h.server}>
         <button class="chev" class:open={expanded.has(k)} aria-label={expanded.has(k) ? "Hide tabs" : "Show tabs"} aria-expanded={expanded.has(k)} onclick={() => toggle(k)}
           ><Icon name="chevron-right" size={12} /></button
         >
@@ -246,7 +247,12 @@
         class:active={isCurrent(server, s) && v.active_window_id === w.window_id}
         data-window={w.window_id}
         data-agent-tab={tabOrigin.isAgent(server, w) ? "" : undefined}
-        title="Middle-click to close · right-click for more"
+        title="Middle-click to close · right-click for more · drag onto another session to move it"
+        onpointerdown={(e) =>
+          startDrag(e, { kind: "window", id: w.window_id, label: w.label || "Tab" }, (_item, t) => {
+            if (t.kind === "session" && t.server === server && t.id !== s.session_id)
+              void tabCall(server, s, "session.transfer_window", { window_id: w.window_id, to_session_id: t.id, focus: false }).then(() => reView(server, t.id));
+          })}
         onclick={() => ontab?.(server, s, w.window_id)}
         onauxclick={(e) => e.button === 1 && (e.preventDefault(), closeTabRow(server, s, w.window_id))}
         oncontextmenu={(e) => (e.preventDefault(), e.stopPropagation(), (tabMenu = key))}
@@ -269,6 +275,10 @@
           "sep",
           { label: "Move up", icon: "arrow-up", disabled: at <= 0, run: () => tabCall(server, s, "session.move_window", { window_id: w.window_id, before_window_id: ws[at - 1]?.window_id }) },
           { label: "Move down", icon: "chevron-down", disabled: at >= ws.length - 1, run: () => tabCall(server, s, "session.move_window", { window_id: w.window_id, ...(ws[at + 2] ? { before_window_id: ws[at + 2].window_id } : {}) }) },
+          ...moveToSessionItems(sessions[server], s.session_id, async (to) => {
+            await tabCall(server, s, "session.transfer_window", { window_id: w.window_id, to_session_id: to, focus: false });
+            await reView(server, to);
+          }),
           "sep",
           { label: "Close", icon: "dismiss", run: () => closeTabRow(server, s, w.window_id) },
           { label: "Close others", icon: "dismiss", disabled: ws.length < 2, run: () => closeOtherRows(server, s, v, w.window_id) },
@@ -499,7 +509,7 @@
     display: inline-flex;
     gap: 3px;
     flex: none;
-  }
+  }
   .pin {
     color: var(--accent);
   }

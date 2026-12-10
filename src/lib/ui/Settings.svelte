@@ -326,6 +326,10 @@
     {#snippet agentCtl()}
       <Toggle label="Group tabs agents open" checked={settings["tabs.groupAgent"]} onchange={(v) => setSetting("tabs.groupAgent", v)} />
     {/snippet}
+    {#snippet updCtl()}
+      <Toggle label="Tell me about Rex server updates" checked={settings["updates.rex"]} onchange={(v) => setSetting("updates.rex", v)} />
+    {/snippet}
+    {@render row("info", "Tell me about Rex server updates", "Once a day, compares each connected server's Rex with the newest stable release and shows how to update one that is behind (once per new version; nothing is installed for you)", updCtl)}
     {@render row("agents", "Group tabs agents open", "Tabs an agent opened with rex run fold into an Agent tabs row in the sidebar and a chip at the end of the tab strip, each opening in place. A tab's menu can say otherwise for one tab", agentCtl)}
   </div>
 
