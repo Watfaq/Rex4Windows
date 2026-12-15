@@ -36,7 +36,7 @@ const checks42 = () => [
   { __typename: "CheckRun", name: "build", workflowName: "CI", status: "COMPLETED", conclusion: "SUCCESS", detailsUrl: "https://github.com/example/repo/actions/runs/554/job/1" },
   st.rerun
     ? { __typename: "CheckRun", name: "test", workflowName: "CI", status: "IN_PROGRESS", conclusion: "", detailsUrl: "https://github.com/example/repo/actions/runs/555/job/2" }
-    : { __typename: "CheckRun", name: "test", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/example/repo/actions/runs/555/job/2" },
+    : { __typename: "CheckRun", name: "test", workflowName: "CI", status: "COMPLETED", conclusion: "FAILURE", detailsUrl: "https://github.com/example/repo/actions/runs/555/job/" + (st.job || 2) },
   { __typename: "StatusContext", context: "lint", state: "PENDING", targetUrl: "https://ci.example/lint" },
 ];
 function pr(n, url) {
@@ -46,7 +46,7 @@ function pr(n, url) {
     headRefName: "feature/login", baseRefName: "main", author: { login: "octo" },
     body: "Fixes the login bug.\n\n## What changed\n\n- greets **rex**\n- calls `login()`\n\n" + Array.from({ length: 30 }, (_, i) => `Line ${i + 1} of the description.`).join("\n\n") + (st.merged ? `\n\nmerged with ${st.merged}` : ""),
     updatedAt: "2026-12-09T08:00:00Z", createdAt: "2026-12-07T08:00:00Z",
-    statusCheckRollup: checks42(), additions: 3, deletions: 1, changedFiles: 2,
+    headRefOid: st.oid || "aaaa", statusCheckRollup: checks42(), additions: 3, deletions: 1, changedFiles: 2,
     files: [{ path: "src/main.rs", additions: 2, deletions: 1 }, { path: "README.md", additions: 1, deletions: 0 }],
     comments: st.comments, reviews: st.reviews,
   };
@@ -72,7 +72,7 @@ if (a[0] === "pr" && a[1] === "diff") {
   ].join("\n"));
   process.exit(0);
 }
-if (a[0] === "pr" && a[1] === "comment") { st.comments.push({ author: { login: "me" }, body: flag("--body"), createdAt: now() }); save(); console.log(a[2] + "#issuecomment-1"); process.exit(0); }
+if (a[0] === "pr" && a[1] === "comment") { const set = /^set (\w+)=(\w+)$/.exec(flag("--body")); if (set) { st[set[1]] = set[2]; save(); process.exit(0); } const as = /^as (\S+): ([^]*)$/.exec(flag("--body")); st.comments.push({ author: { login: as ? as[1] : "me" }, body: as ? as[2] : flag("--body"), createdAt: now() }); save(); console.log(a[2] + "#issuecomment-1"); process.exit(0); }
 if (a[0] === "pr" && a[1] === "review") {
   st.reviews.push({ author: { login: "me" }, state: a.includes("--approve") ? "APPROVED" : "CHANGES_REQUESTED", body: flag("--body") || "", submittedAt: now() }); save(); process.exit(0);
 }
@@ -92,15 +92,82 @@ if (a[0] === "run" && a[1] === "rerun" && a[2] === "555" && a.includes("--failed
 console.error("unexpected: " + a.join(" ")); process.exit(2);
 '@ | Set-Content "$d\gh.js"
 "@node `"%~dp0gh.js`" %*" | Set-Content "$d\gh.cmd"
-# Stand-in Claude Code: sets the session's title as the terminal title, as Claude Code does.
-New-Item -ItemType Directory -Force "$d\claude-code" | Out-Null
-# It takes bracketed pastes (as Claude Code does) and prints what it is sent; Ctrl+C ends it.
+# Stand-in Claude Code (cli.js [title] [conversation id] [bg]): sets the title as the terminal title and
+# records which conversation it runs (claude\sessions\<pid>.json), as Claude Code does; draws its input
+# box; a long paste shows as [Pasted text #1 +N lines], a very long one with its start and end around
+# [...Truncated text #1 +N lines...], and an Enter right behind a paste is taken as part of it. Prints
+# what it gets (GOT) and each message that goes (SENT, and SUM <length>:<hash> of it).
+# Ctrl+A / Ctrl+B: an unsent draft in the box / empty it; Ctrl+E / Ctrl+F: a turn starts / ends;
+# Ctrl+N: Enter stops working / works again; Ctrl+O: slow from now on: a paste shows up 1.5 s late, and
+# two Enters after each are lost / as before; Ctrl+C ends it. "bg": says it works on background tasks.
+New-Item -ItemType Directory -Force "$d\claude-code", "$d\claude\sessions" | Out-Null
 @'
-process.stdout.write("\x1b]0;" + (process.argv[2] || "✳ Speed up the parser") + "\x07\x1b[?2004h");
+const fs = require("fs"), path = require("path"), C = String.fromCharCode, E = C(27), out = (s) => process.stdout.write(s);
+const title = process.argv[2] || C(0x2733) + " Speed up the parser", id = process.argv[3] || "s77", bg = process.argv[4] === "bg";
+fs.writeFileSync(path.join(__dirname, "..", "claude", "sessions", process.pid + ".json"), JSON.stringify({ pid: process.pid, sessionId: id, kind: "interactive", entrypoint: "cli" }));
+out(E + "]0;" + title + C(7) + E + "[?2004h");
+if (bg) for (const s of ["state=working", "id=bash1:state=working"]) out(E + "]7501;" + s + ":app=claude-code" + E + C(92));
+let parts = [], run = false, deaf = false, slow = false, lose = 0, n = 0, pasted = 0, drawn = 0, buf = "";
+const R = C(0x2500).repeat(40), shown = () => parts.map((p) => p.show).join("");
+function draw(line) {
+  let s = drawn ? E + "[" + drawn + "F" + E + "[J" : "";
+  if (line) s += line + "\r\n";
+  const ls = [...(run ? [C(0xb7) + " Cogitating" + C(0x2026) + " (1m 2s)"] : []), R, C(0x276f) + " " + shown(), R, "  auto mode on " + C(0xb7) + (run ? " esc to interrupt" : " 1 shell")];
+  const wide = (l) => [...l].reduce((k, c) => k + (c.charCodeAt(0) > 0x2e00 ? 2 : 1), 0);
+  drawn = ls.reduce((k, l) => k + Math.max(1, Math.ceil(wide(l) / (process.stdout.columns || 80))), 0);
+  out(s + ls.join("\r\n") + "\r\n");
+}
+const cut = (t) => t.replace(/[\r\n]+/g, " ");
+const sum = (t) => [...t].reduce((h, c) => (Math.imul(h, 31) + c.codePointAt(0)) | 0, 7).toString(36);
+function paste(t) {
+  if (slow) { pasted = Infinity; lose = 2; return setTimeout(() => put(t), 1500); }
+  put(t);
+}
+function put(t) {
+  pasted = Date.now();
+  const nl = (t.match(/\r\n|\r|\n/g) || []).length;
+  const text = t.replace(/\r\n?/g, "\n");
+  parts.push({ text, show: t.length > 10000 ? cut(t.slice(0, 100)) + "[...Truncated text #" + ++n + " +" + nl + " lines...]" + cut(t.slice(-100)) : nl > 2 || t.length > 800 ? "[Pasted text #" + ++n + " +" + nl + " lines]" : t.replace(/[\r\n]+/g, " ") });
+  draw("GOT " + JSON.stringify(E + "[200~" + t.slice(0, 4000) + E + "[201~"));
+}
+function key(c) {
+  if (c === C(3)) process.exit(0);
+  if (c === C(1)) parts = [{ text: "half a thought", show: "half a thought" }];
+  else if (c === C(2)) parts = [];
+  else if (c === C(5) || c === C(6)) run = c === C(5);
+  else if (c === C(14)) deaf = !deaf;
+  else if (c === C(15)) { slow = !slow; lose = 0; }
+  else if (c === C(8) || c === C(127)) {
+    const p = parts[parts.length - 1];
+    if (p && p.show.startsWith("[Pasted")) parts.pop();
+    else if (p && !(p.show = p.show.slice(0, -1))) parts.pop();
+  } else if (c === "\r") {
+    if (deaf || Date.now() - pasted < 100 || lose > 0) { if (pasted < Infinity) lose--; return draw("ENTER LOST"); }
+    const t = parts.map((p) => p.text).join("");
+    parts = [];
+    return draw("GOT \"\\r\"" + (t ? "\r\nSENT " + JSON.stringify(t.slice(0, 4000)) + "\r\nSUM " + t.length + ":" + sum(t) + ";" : ""));
+  } else if (c >= " ") parts.push({ text: c, show: c });
+  draw();
+}
+draw();
 if (process.stdin.isTTY) process.stdin.setRawMode(true);
-process.stdin.resume();
-process.stdin.on("data", (b) => { if (b.length === 1 && b[0] === 3) process.exit(0); console.log("GOT " + JSON.stringify(b.toString())); });
+process.stdin.setEncoding("utf8");
+process.stdin.on("data", (b) => {
+  buf += b.toString();
+  while (buf) {
+    if (buf.startsWith(E + "[200~")) {
+      const e = buf.indexOf(E + "[201~");
+      if (e < 0) return;
+      const t = buf.slice(6, e);
+      buf = buf.slice(e + 6);
+      paste(t);
+    } else if ((E + "[200~").startsWith(buf)) return;
+    else { const c = buf[0]; buf = buf.slice(1); key(c); }
+  }
+});
 '@ | Set-Content "$d\claude-code\cli.js"
+# The same in a WSL shell (node from the PATH, or where fnm keeps it).
+[IO.File]::WriteAllText("$d\wsl.sh", 'n=$(command -v node || ls ~/.local/share/fnm/node-versions/*/installation/bin/node 2>/dev/null | tail -1); exec "$n" "$(dirname "$0")/claude-code/cli.js" WSL s-wsl' + "`n")
 $proj = "$d\claude\projects\" + ("$d\withpr" -replace '[^A-Za-z0-9]', '-')
 New-Item -ItemType Directory -Force $proj | Out-Null
 @(
@@ -115,8 +182,21 @@ New-Item -ItemType Directory -Force $proj | Out-Null
 # A later session whose title no pane shows: a Claude pane with another title gets it.
 @(
   '{"type":"ai-title","aiTitle":"Look at the cache","sessionId":"s95"}',
-  '{"type":"assistant","sessionId":"s95","message":{"content":[{"type":"text","text":"See https://github.com/example/repo/pull/95"}]}}'
+  '{"type":"assistant","sessionId":"s95","message":{"content":[{"type":"text","text":"See https://github.com/example/repo/pull/95"}]}}',
+  # It created PR 42.
+  '{"type":"assistant","sessionId":"s95","message":{"content":[{"type":"tool_use","id":"t42","name":"Bash","input":{"command":"git push -u origin HEAD && gh pr create --fill"}}]}}',
+  '{"type":"user","sessionId":"s95","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t42","content":"https://github.com/example/repo/pull/42"}]}}'
 ) | Set-Content "$proj\s95.jsonl"
+# Another conversation in the same folder, on the same branch, that only came across PR 42: it looked at
+# it and Claude Code linked it. AutoFix sent it PR 42's findings once.
+@(
+  (@{ type = "user"; sessionId = "s60"; cwd = "$d\withpr"; timestamp = "2026-12-08T10:00:00Z" } | ConvertTo-Json -Compress),
+  '{"type":"ai-title","aiTitle":"Compare the speed","sessionId":"s60"}',
+  '{"type":"assistant","sessionId":"s60","message":{"content":[{"type":"tool_use","id":"t60","name":"Bash","input":{"command":"gh pr view --json url -q .url"}}]}}',
+  '{"type":"user","sessionId":"s60","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t60","content":"https://github.com/example/repo/pull/42"}]}}',
+  '{"type":"pr-link","sessionId":"s60","prNumber":42,"prUrl":"https://github.com/example/repo/pull/42","prRepository":"example/repo","timestamp":"2026-12-08T10:05:00Z"}'
+) | Set-Content "$proj\s60.jsonl"
+(Get-Item "$proj\s60.jsonl").LastWriteTime = (Get-Date).AddMinutes(-60)
 (Get-Item "$proj\s77.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
 # Prints the bytes of each read, in hex, after Ctrl+C (raw mode: it arrives as a byte).
 @'
@@ -127,7 +207,7 @@ process.stdin.on("data", (b) => { got.push(b.toString("hex")); if (b.includes(3)
 $env:REX4W_GH = "$d\gh.cmd"
 $env:REX4W_CLAUDE_DIR = "$d\claude"
 try {
-  & "$PSScriptRoot\run-p.ps1" -Scenario pr-all -Exe $Exe -Wsl "" -TimeoutSec 240
+  & "$PSScriptRoot\run-p.ps1" -Scenario pr-all -Exe $Exe -Wsl "" -TimeoutSec 570
 } finally {
   Remove-Item Env:REX4W_GH, Env:REX4W_CLAUDE_DIR -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue

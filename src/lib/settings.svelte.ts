@@ -61,6 +61,17 @@ export type Settings = {
   "notifications.waiting": boolean;
   /** Toast when a program exits with an error / a connection fails. */
   "notifications.failed": boolean;
+  /** Toast when an agent (a program that names itself, like Claude Code) finishes its work. */
+  "notifications.done": boolean;
+  /** Minutes an agent may say "working" while its screen doesn't change before it is marked as maybe stuck (0: never). */
+  "agents.stuckMinutes": number;
+  /** AutoFix on by itself for the user's own open PRs whose Claude Code pane is clear (the one that
+   * created it or is on its branch); others ask in the PR view. Each PR can still be turned off. */
+  "autofix.auto": boolean;
+  /** The + on a project: what was picked last ("worktree" | "main", "terminal" | "claude"). */
+  "projects.newKind": string;
+  /** The new-tab menu: what was picked last ("here" | "worktree", "terminal" | "claude"). */
+  "tabs.newKind": string;
   /** Reopen the last session on start. */
   "startup.restoreSession": boolean;
   /** Forward this PC's SSH agent (e.g. 1Password's) to sessions on ssh:// servers. */
@@ -139,6 +150,11 @@ export const defaults: Settings = {
   "layout.panelPrsFirst": false,
   "notifications.waiting": true,
   "notifications.failed": true,
+  "notifications.done": true,
+  "agents.stuckMinutes": 10,
+  "autofix.auto": true,
+  "projects.newKind": "worktree:terminal",
+  "tabs.newKind": "here:terminal",
   "startup.restoreSession": true,
   "agent.forward": true,
   "agent.forwardOff": [],
@@ -294,9 +310,11 @@ export function rememberSession(current: { server: string; session_id: string } 
 }
 
 /** Shared UI state other components may toggle. */
-export const ui = $state({ settingsOpen: false });
+/** `section`: the heading to scroll to when it opens (its `data-section`). */
+export const ui = $state<{ settingsOpen: boolean; section: string }>({ settingsOpen: false, section: "" });
 
-export function openSettings() {
+export function openSettings(section?: unknown) {
+  ui.section = typeof section === "string" ? section : "";
   ui.settingsOpen = true;
 }
 

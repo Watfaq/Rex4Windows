@@ -10,8 +10,17 @@
 
 <div class="toasts" aria-live="polite">
   {#each toasts as t (t.id)}
+    <!-- The action's button is there for the keyboard. -->
+    <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
     <div
       class="toast {t.kind}"
+      class:go={t.go}
+      data-toast={t.key}
+      onclick={(e) => {
+        if (!t.go || (e.target as HTMLElement).closest("button") || getSelection()?.toString()) return;
+        t.action?.run();
+        dismiss(t.id);
+      }}
       role={t.kind === "error" ? "alert" : "status"}
       animate:flip={{ duration: 200, easing: cubicOut }}
       in:fly={{ y: 16, duration: 250, easing: cubicOut }}
@@ -62,6 +71,9 @@
     background: var(--bg-flyout);
     box-shadow: var(--shadow-flyout);
     user-select: text;
+  }
+  .toast.go {
+    cursor: pointer;
   }
   .ic {
     margin-top: 1px;

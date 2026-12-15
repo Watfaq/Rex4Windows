@@ -1,14 +1,16 @@
 <script lang="ts">
-  // Claude Code usage of one Claude account: the 5-hour and weekly quota
-  // windows with reset countdowns, today, and the last 24 hours. The quota is
-  // the account's, so everything here is merged over every connected host
-  // signed in to it (claude.accountOf); `server` adds that machine's share.
+  // Claude usage of one account. First the official numbers: how much of the
+  // 5-hour and weekly quota is used and when it resets, as Claude Code itself
+  // was told (claude.officialOf). Below, folded, what this PC can work out from
+  // the transcripts of every connected host signed in to it: tokens, costs,
+  // today, by device; `server` adds that machine's share.
   // Windows are estimated from message times unless Claude Code wrote a limit
   // message naming the reset.
   import Icon from "../ui/Icon.svelte";
+  import { openSettings } from "../settings.svelte";
   import Spark from "./Spark.svelte";
   import { claude, type AccountUsage } from "./claude.svelte";
-  import { clock, countdown, fmtCost, fmtTokens, tokensOf } from "./format";
+  import { clock, countdown, ago, fmtCost, fmtTokens, tokensOf } from "./format";
 
   type Props = {
     /** Show this server's account, and its share. */
@@ -29,8 +31,19 @@
   const five = $derived(resets.find((r) => r.kind === "5h"));
   const week = $derived(resets.find((r) => r.kind === "weekly"));
   const limit = $derived(acc?.limits.find((l) => (l.reset_ms ?? 0) > now || resets.some((r) => r.exact && r.source === l.text)));
+  const official = $derived(acc ? claude.officialOf(acc) : []);
+  /** The newest reading; without a Claude Code running for ten minutes nothing new comes. */
+  const read = $derived(Math.max(0, ...official.map((o) => o.at)));
+  const OLD = 10 * 60e3;
+  let details = $state(false);
   const devices = $derived(acc?.hosts.filter((x) => x.week.messages > 0 || x.today.messages > 0) ?? []);
-  const scopeNote = "Only Claude Code on the devices connected here is counted; use on claude.ai or other computers isn't, so the totals are a lower bound.";
+  const scopeNote = "Estimated from transcripts, at API list prices. Only Claude Code on the devices connected here is counted; use on claude.ai or other computers isn't, so the totals are a lower bound and differ from the usage page on claude.ai.";
+  /** How fresh it is: the oldest read of its places, and what couldn't be read. */
+  const places = $derived((acc?.hosts ?? []).map((x) => ({ id: x.server, ...claude.hosts[x.server] })));
+  const reading = $derived(places.some((p) => p.sum?.behind));
+  const oldest = $derived(Math.min(...places.map((p) => p.at ?? 0)));
+  const bad = $derived(Object.entries(claude.hosts).filter(([, x]) => x.error).map(([id]) => label(id)));
+
 
   function frac(start: number | null, end: number, len: number) {
     const s = start ?? end - len;
@@ -38,19 +51,49 @@
   }
 </script>
 
-{#if acc && (acc.week.messages > 0 || acc.limits.length || acc.block?.active)}
+{#if acc && (official.length || acc.week.messages > 0 || acc.limits.length || acc.block?.active)}
   <div class="cw" class:compact data-usage-account={acc.account?.uuid ?? ""} data-usage-host={server ?? ""}>
     <div class="scope" title={scopeNote}>
       <span class="who">{acc.account?.email || "Claude account"}</span>
       <span class="grow"></span>
-      <span class="devs" data-devices={acc.hosts.length}>{acc.hosts.length === 1 ? "1 device" : `${acc.hosts.length} devices`} connected here</span>
+      {#if read}<span class="devs" class:badp={now - read > OLD} data-official-at={read}>{now - read > OLD ? "Last updated" : "Updated"} {ago(now - read)}</span>{/if}
     </div>
+    {#each [{ key: "5h", name: "5-hour window" }, { key: "weekly", name: "Weekly window" }] as w (w.key)}
+      {@const o = official.find((x) => x.kind === w.key)}
+      {#if o}
+        <div class="win" data-official={w.key} title="Official: told to Claude Code on {label(o.server)}">
+          <div class="row">
+            <span class="name">{w.name}</span><span class="grow"></span>
+            {#if o.over}<span class="none">ended {clock(o.end, now)}</span>{:else}<span class="reset">resets in <b>{countdown(o.end - now)}</b></span>{/if}
+          </div>
+          {#if o.over}
+            <div class="row sub"><span class="none">Known again when Claude Code next answers</span></div>
+          {:else}
+            <div class="track" class:high={o.pct >= 80}><i style="width:{Math.min(100, o.pct)}%"></i></div>
+            <div class="row sub"><span class="pct" data-official-pct={o.pct}>{Math.round(o.pct)}% used</span><span class="grow"></span><span class="at">{clock(o.end, now)}</span></div>
+          {/if}
+        </div>
+      {/if}
+    {/each}
+    {#if !official.length}
+      <div class="none" data-official-none>No official numbers yet: Claude Code hands them over through its status line, which isn't set up on these devices or hasn't run since.
+        <button class="setup" onclick={() => openSettings("usage")}>Set it up in Settings</button></div>
+    {/if}
     {#if limit}
       <div class="limit" title={limit.text}>
         <Icon name="warning" size={14} />
         <span>{limit.text.split("|")[0]}</span>
       </div>
     {/if}
+    <button class="fold" aria-expanded={details} data-usage-details onclick={() => (details = !details)}>
+      <Icon name={details ? "chevron-down" : "chevron-right"} size={12} /> Estimated from transcripts
+    </button>
+    {#if details}
+    <div class="scope" data-usage-fresh>
+      <span data-devices={acc.hosts.length}>{acc.hosts.length === 1 ? "1 device" : `${acc.hosts.length} devices`}</span>
+      {#if reading}Reading the transcripts…{:else if oldest > 0}Updated {Math.max(0, now - oldest) < 60000 ? "just now" : `${Math.round((now - oldest) / 60000)} min ago`}{/if}
+      {#if bad.length}<span class="grow"></span><span class="badp" title="Their Claude Code usage couldn't be read now; what was read before still counts">not read: {bad.join(", ")}</span>{/if}
+    </div>
     {#each [{ r: five, name: "5-hour window", key: "5h" as const, len: 5 * 3600e3 }, { r: week, name: "Weekly window", key: "weekly" as const, len: 7 * 86400e3 }] as w (w.name)}
       {@const mine = share ? (w.key === "5h" ? share.block : share.weekly) : null}
       <div class="win" data-window={w.key}>
@@ -122,6 +165,7 @@
         </div>
       {/if}
       <div class="note">{scopeNote}</div>
+    {/if}
     {/if}
   </div>
 {:else if h?.error || h?.sum?.error}
@@ -264,6 +308,42 @@
   }
   .devs {
     white-space: nowrap;
+  }
+  .pct {
+    color: var(--text-1);
+    font-weight: var(--fw-semibold);
+  }
+  .track.high i {
+    background: var(--dot-warn);
+  }
+  .setup {
+    padding: 0;
+    border: 0;
+    background: none;
+    color: var(--accent-text, var(--accent));
+    font: inherit;
+    cursor: default;
+  }
+  .setup:hover {
+    text-decoration: underline;
+  }
+  .fold {
+    display: flex;
+    align-items: center;
+    gap: var(--sp-2);
+    padding: var(--sp-2) 0;
+    border: 0;
+    background: none;
+    color: var(--text-3);
+    font: inherit;
+    text-align: left;
+    cursor: default;
+  }
+  .fold:hover {
+    color: var(--text-1);
+  }
+  .badp {
+    color: var(--warn);
   }
   .mine {
     color: var(--text-3);

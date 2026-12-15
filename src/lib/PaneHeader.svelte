@@ -40,8 +40,6 @@
     badge?: import("svelte").Snippet;
     /** The focused pane's program, for its icon. */
     kind?: import("./ui/kinds").Kind;
-    /** Buttons before the menu (broadcast toggle). */
-    tools?: import("svelte").Snippet;
     /** The pane's pull request, or why there is none (first line of the menu). */
     prInfo?: { text: string };
     /** Show the tab's pull requests in the right panel. */
@@ -68,7 +66,6 @@
     ondragstart,
     badge,
     kind,
-    tools,
     prInfo,
     onshowprs,
     keybar = false,
@@ -112,7 +109,6 @@
       {/each}
     </div>
   {/if}
-  {@render tools?.()}
   {#if onpark}<button class="hb park" title="Park in drawer (keeps running)" aria-label="Park in drawer" data-park-pane onpointerdown={(e) => e.stopPropagation()} onclick={onpark}><Icon name="drawer" size={13} /></button>{/if}
   <button class="pm" title="Pane actions" onpointerdown={(e) => e.stopPropagation()} onclick={() => (menu = !menu)}>⋯</button>
   {#if menu}

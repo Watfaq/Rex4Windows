@@ -4,6 +4,9 @@
 // second-client helper running: `cargo run --example second_client --
 // rex4w-test-e-clients` (it waits for the session). Sessions are labeled
 // rex4w-test-e-* and destroyed at the end.
+import { CLAUDE_FAKE } from "./autotestFake";
+import { promptBox } from "./claudePrompt";
+import { announce } from "./announce.svelte";
 import { tick } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { rex, SHELL, type View, type Win } from "./rex";
@@ -17,8 +20,9 @@ import { leaves } from "./rex";
 import { copies } from "./termclip";
 import { restore, resumeDir, panesOf, missingWindows, type SNode } from "./restore.svelte";
 import { tabOrigin } from "./tabOrigin.svelte";
-import { toasts, dismiss } from "./notify.svelte";
+import { toasts, dismiss, notify } from "./notify.svelte";
 import { rexUpdates, parseManifest, cmpVersion, upgradeHow } from "./rexUpdates.svelte";
+import { stuck, normalizeScreen } from "./stuck.svelte";
 import { claude } from "./usage/claude.svelte";
 
 export type CtxE = {
@@ -588,6 +592,366 @@ async function restoreKept(c: CtxE, out: Out) {
 }
 
 // Tabs an agent opened: folded into a chip at the end of the tab strip, opened in place.
+/** e-bcast: a message to many panes. Two test sessions, each with fake Claude Code panes (they
+ * report app=claude-code, print what they get) and a plain shell: Claude Code only reaches
+ * only them, in both sessions; a pane left out gets nothing; a busy one gets it once idle. */
+async function bcastTest(c: CtxE, out: Out) {
+  const r: Out = { checks: {} };
+  out.bcast = r;
+  const ck = (name: string, ok: boolean, detail?: unknown) => (((r.checks as any)[name] = ok), detail !== undefined && ((r as any)[name] = detail));
+  const write = (sid: string, block: string, data: string) => rex.call(c.server, "com.superlogical.terminal.write", { session_id: sid, block_id: block, args: { data } });
+  const screen = async (sid: string, block: string) =>
+    ((await rex.call<any>(c.server, "com.superlogical.terminal.format", { session_id: sid, block_id: block, args: { format: "text", trim: true } }).catch(() => ({}))).content ?? "") as string;
+  const fake = (sid: string, block: string, mode = "idle") => write(sid, block, `cls; $j='${CLAUDE_FAKE}'; node -e $j ${mode}\r`);
+  const tab = async (sid: string) => {
+    const w = await rex.call<any>(c.server, "session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, options: {} } }, focus: false });
+    const list = await rex.call<any>(c.server, "session.list_blocks", { session_id: sid });
+    return (list.blocks as any[]).map((b) => b.block_id as string).find((b) => JSON.stringify(w).includes(b))!;
+  };
+  const made: string[] = [];
+  try {
+    await c.newSession(c.server, "rex4w-test-e-bc-a");
+    const sa = c.current()!.session_id;
+    made.push(sa);
+    await c.sleep(1500);
+    const a1 = c.activeWindow()!.focused_block_id!;
+    const aSh = await tab(sa);
+    await c.newSession(c.server, "rex4w-test-e-bc-b");
+    const sb = c.current()!.session_id;
+    made.push(sb);
+    await c.sleep(1500);
+    const b1 = c.activeWindow()!.focused_block_id!;
+    const b2 = await tab(sb);
+    const b3 = await tab(sb);
+    await c.sleep(2500);
+    await fake(sa, a1);
+    // This one shows a paste late and loses the first two Enters.
+    await fake(sb, b1, "lazy");
+    await fake(sb, b2, "busy");
+    await fake(sb, b3);
+    await c.sleep(2500);
+    const bm = (window as any).__rexBmsg;
+    ck("dialog is there", !!bm);
+    if (!bm) return;
+    const MSG = "BCAST-" + Date.now().toString(36);
+    bm.show({ text: MSG, scope: "all", claudeOnly: true });
+    const rowsOf = async () => {
+      for (let i = 0; i < 80; i++) {
+        if (document.querySelector("[data-bm-list] .dim, [data-bm-row], [data-bm-none]") && !/Looking/.test(document.querySelector("[data-bm-list]")?.textContent ?? "")) break;
+        await c.sleep(100);
+      }
+      return [...document.querySelectorAll<HTMLElement>("[data-bm-row]")].map((e) => e.dataset.bmRow!);
+    };
+    const rows = await rowsOf();
+    const same = (a: string[], b: string[]) => a.length === b.length && b.every((x) => a.includes(x));
+    ck("all servers, Claude Code only: the four fake Claude panes of both sessions, not the shell", same(rows, [a1, b1, b2, b3]), { rows, a1, aSh, b1, b2, b3 });
+    ck("the busy one shows working", /working/.test(document.querySelector(`[data-bm-row="${b2}"]`)?.textContent ?? ""), document.querySelector(`[data-bm-row="${b2}"]`)?.textContent);
+    // Leave b3 out, send.
+    document.querySelector<HTMLInputElement>(`[data-bm-row="${b3}"] input`)?.click();
+    await c.sleep(200);
+    (document.querySelector(".bm-go") as HTMLButtonElement)?.click();
+    for (let i = 0; i < 100 && !document.querySelector("[data-bm-sum]"); i++) await c.sleep(100);
+    const sum = document.querySelector("[data-bm-sum]")?.textContent ?? "";
+    ck("result: sent 2, waiting 1, failed 0", /Sent 2 · waiting 1 · failed 0/.test(sum), { sum, rows: [...document.querySelectorAll("[data-bm-row]")].map((e) => e.textContent) });
+    const got = async (sid: string, b: string) => (await screen(sid, b)).includes("GOT:" + MSG);
+    const t0 = Date.now();
+    for (let i = 0; i < 150 && !((await got(sa, a1)) && (await got(sb, b1))); i++) await c.sleep(200);
+    r.arrivedMs = Date.now() - t0;
+    ck("both sessions' idle Claude panes got it", (await got(sa, a1)) && (await got(sb, b1)), { a1: (await screen(sa, a1)).slice(-160), b1: (await screen(sb, b1)).slice(-160) });
+    const lazy = await screen(sb, b1);
+    ck("one that loses an Enter gets it all the same, once", lazy.split("LOST").length === 3 && lazy.split("GOT:" + MSG).length === 2, lazy.slice(-300));
+    ck("the shell got nothing", !(await screen(sa, aSh)).includes(MSG), (await screen(sa, aSh)).slice(-200));
+    ck("the pane left out got nothing", !(await got(sb, b3)));
+    ck("the busy one not yet", !(await got(sb, b2)));
+    let later = false;
+    for (let i = 0; i < 60 && !later; i++) {
+      await c.sleep(1000);
+      later = await got(sb, b2);
+    }
+    ck("the busy one gets it once idle", later, (await screen(sb, b2)).slice(-200));
+    // Every terminal pane: the shell is listed too. This session only: b's panes.
+    (document.querySelector("[data-bm-everyone]") as HTMLElement)?.click();
+    await c.sleep(300);
+    const all = await rowsOf();
+    ck("all terminal panes: the shell too", all.includes(aSh) && all.length === 5, all);
+    (document.querySelector("[data-bm-claude]") as HTMLElement)?.click();
+    await c.sleep(300);
+    (document.querySelector('[data-bm-scope="session"]') as HTMLElement)?.click();
+    await c.sleep(300);
+    const here = await rowsOf();
+    ck("this session: only its panes", same(here, [b1, b2, b3]), here);
+    for (const [sid, b] of [[sa, a1], [sb, b1], [sb, b2], [sb, b3]]) await write(sid, b, "\x03").catch(() => {});
+    document.querySelector<HTMLElement>(".dialog .close, [data-dialog-close]")?.click();
+
+    // Claude Code's screen, its input box and its status as it really reports them: a turn
+    // ("turn"), only background tasks left, still "working" ("bg"), a question ("ask"), a turn with
+    // unsent text in the box ("draft"), one that doesn't react to Esc ("deaf"), no turn with unsent
+    // text ("idraft") or with only Claude Code's own dim suggestion ("hint").
+    const modes = ["turn", "bg", "ask", "draft", "deaf", "idraft", "hint"];
+    const at: Record<string, string> = { turn: b1, bg: b2, ask: b3, draft: await tab(sb), deaf: await tab(sb), idraft: await tab(sb), hint: await tab(sb) };
+    await c.sleep(2500);
+    for (const m of modes) await write(sb, at[m], `cls; $k='${CLAUDE_FAKE}'; node -e $k ${m}\r`);
+    await c.sleep(3500);
+    const scr: Record<string, string> = {};
+    const readAll = async () => {
+      for (const m of modes) scr[m] = await screen(sb, at[m]);
+      return { ...scr };
+    };
+    ck("fakes are up", Object.entries(await readAll()).every(([m, s]) => s.includes("MODE:" + m)), { ...scr });
+    const recs = (await rex.call<any>(c.server, "com.superlogical.terminal.program_status", { session_id: sb, block_id: at.bg, args: {} })).records;
+    ck("the background one reports itself and its task as working", recs.length === 2 && recs.every((x: any) => x.state === "working"), recs);
+    const row = (m: string) => document.querySelector<HTMLElement>(`[data-bm-row="${at[m]}"]`);
+    const res = (m: string) => row(m)?.querySelector<HTMLElement>("[data-bm-result]")?.dataset.bmResult;
+    const sendAll = async (text: string, only: string[], force: boolean) => {
+      bm.show({ text, scope: "session", claudeOnly: true });
+      await c.sleep(300);
+      await rowsOf();
+      const forceBox = document.querySelector<HTMLInputElement>("[data-bm-force]")!;
+      const off = !forceBox.checked;
+      if (force) forceBox.click();
+      for (const m of modes) if (!only.includes(m)) row(m)?.querySelector<HTMLInputElement>("input")?.click();
+      await c.sleep(200);
+      (document.querySelector(".bm-go") as HTMLButtonElement)?.click();
+      for (let i = 0; i < 200 && !document.querySelector("[data-bm-sum]"); i++) await c.sleep(100);
+      return off;
+    };
+    const M1 = MSG + "-one", M2 = MSG + "-two";
+    const off = await sendAll(M1, modes, false);
+    await c.sleep(1000);
+    await readAll();
+    ck("interrupting is off at first", off);
+    ck("background tasks only: sent at once, not interrupted", res("bg") === "sent" && scr.bg.includes("GOT:" + M1) && !scr.bg.includes("ESC"), { res: res("bg"), row: row("bg")?.textContent, s: scr.bg });
+    ck("an unsent draft: skipped, said, the draft alone", res("idraft") === "skipped" && !scr.idraft.includes(M1) && !scr.idraft.includes("ESC") && /unsent draft/.test(row("idraft")?.textContent ?? "") && /not sent \(draft\) 1/.test(document.querySelector("[data-bm-sum]")?.textContent ?? ""), { row: row("idraft")?.textContent, sum: document.querySelector("[data-bm-sum]")?.textContent, s: scr.idraft });
+    ck("only Claude Code's suggestion in the box: sent", res("hint") === "sent" && scr.hint.includes("GOT:" + M1), { row: row("hint")?.textContent, s: scr.hint });
+    {
+      const E = "\x1b";
+      const bx = (s: string) => promptBox(`x\r\n${E}[0m${E}[38;2;136;136;136m${"─".repeat(30)}${E}[0m\r\n${s}${E}[0m\r\n${E}[38;2;1;2;3m${"─".repeat(30)}${E}[0m\r\n${E}[2C? for shortcuts\r\n`)?.text;
+      const got = [bx("❯\xa0"), bx(`❯\xa0${E}[0m${E}[2m好，推上去`), bx("❯\xa0half"), bx(`❯\xa0${E}[38;2;9;2;2mhalf`), bx(`❯\xa0/mod${E}[7me${E}[27m${E}[2ml`), bx(`❯\xa0${E}[7ma${E}[27m`), bx(`!\xa0`), bx(`❯\xa0${E}[2m[Pasted text #1 +9 lines]`), bx("❯\xa0one\r\n  two")];
+      const cut = promptBox(`x\r\n${"─".repeat(8)}\ufffd${"─".repeat(21)}\r\n\ufffd\xa0half\r\n${"─".repeat(30)}\r\n  ok\r\n`);
+      ck("input box: read though a character of its frame arrived broken", cut?.text === "half", cut);
+      ck("input box: suggestions aren't drafts, typed text, colors, pastes and shell mode are", JSON.stringify(got) === JSON.stringify(["", "", "half", "half", "/mod", "a", "!", "[Pasted text #1 +9 lines]", "one\n  two"]), got);
+    }
+    ck("a running turn, a question: wait, untouched", ["turn", "ask", "draft", "deaf"].every((m) => res(m) === "queued" && !scr[m].includes(M1) && !scr[m].includes("ESC")), { rows: modes.map((m) => row(m)?.textContent), scr: { ...scr } });
+    ck("Send now on the ones in a turn, not on the one asking", ["turn", "draft", "deaf"].every((m) => !!row(m)?.querySelector("[data-bm-now]")) && !row("ask")?.querySelector("[data-bm-now]"));
+    row("turn")?.querySelector<HTMLElement>("[data-bm-now]")?.click();
+    for (let i = 0; i < 100 && res("turn") !== "sent"; i++) await c.sleep(100);
+    await c.sleep(600);
+    await readAll();
+    ck("Send now: that one is interrupted once, then gets it", res("turn") === "sent" && scr.turn.includes("GOT:" + M1) && !scr.turn.includes("EARLY") && scr.turn.split("ESC").length === 2, scr.turn);
+    ck("…the others still wait", ["ask", "draft", "deaf"].every((m) => res(m) === "queued" && !scr[m].includes("ESC")), { ...scr });
+    announce.cancel();
+    // A turn again, and everything forced.
+    await write(sb, at.turn, "\x03");
+    await c.sleep(1200);
+    await write(sb, at.turn, "cls; node -e $k turn\r");
+    await c.sleep(2500);
+    await sendAll(M2, modes, true);
+    await c.sleep(1000);
+    await readAll();
+    ck("forced: a running turn is interrupted once, then gets it", res("turn") === "sent" && scr.turn.includes("GOT:" + M2) && !scr.turn.includes("EARLY") && scr.turn.split("ESC").length === 2, scr.turn);
+    ck("forced: one that can take it isn't interrupted", res("bg") === "sent" && scr.bg.includes("GOT:" + M2) && !scr.bg.includes("ESC"), scr.bg);
+    ck("forced: a question is left alone, waits", res("ask") === "queued" && !scr.ask.includes("ESC") && !scr.ask.includes(M2), { row: row("ask")?.textContent, s: scr.ask });
+    ck("forced: unsent text in the box: not interrupted, not sent, said", res("draft") === "skipped" && !scr.draft.includes("ESC") && !scr.draft.includes(M2) && /unsent/.test(row("draft")?.textContent ?? ""), { row: row("draft")?.textContent, s: scr.draft });
+    ck("forced: no stop after Esc: one Esc, nothing sent, waits", res("deaf") === "queued" && scr.deaf.split("ESC").length === 2 && !scr.deaf.includes(M2), { row: row("deaf")?.textContent, s: scr.deaf });
+    announce.cancel();
+    ck("cancelled: nothing waits", !Object.keys(announce.queue).length);
+    ck("one way to broadcast: no toggle in the title bar, no second menu", !document.querySelector(".bc-toggle, .bc-pill") && ![...document.querySelectorAll("button")].some((b) => /Broadcast input/.test(b.getAttribute("aria-label") ?? "")));
+    for (const m of modes) await write(sb, at[m], "\x03").catch(() => {});
+    document.querySelector<HTMLElement>(".dialog .close, [data-dialog-close]")?.click();
+  } finally {
+    for (const s of made) await destroy(c, s);
+  }
+  r.pass = Object.values(r.checks as any).every(Boolean);
+}
+
+/** e-ime: Chinese through an input method: composition events on the pane's text box (as an
+ * IME sends them) reach the shell; a notice, the stuck check and a status change meanwhile
+ * don't move the focus or cut the composition. */
+async function imeTest(c: CtxE, out: Out) {
+  const r: Out = { checks: {} };
+  out.ime = r;
+  const ck = (name: string, ok: boolean, detail?: unknown) => (((r.checks as any)[name] = ok), detail !== undefined && ((r as any)[name] = detail));
+  const poll = async <T,>(f: () => T | undefined | null, ms: number): Promise<T | undefined> => {
+    for (let i = 0; i < ms; i += 100) {
+      const v = f();
+      if (v) return v;
+      await c.sleep(100);
+    }
+    return undefined;
+  };
+  await c.newSession(c.server, "rex4w-test-e-ime");
+  const sid = c.current()?.session_id;
+  try {
+    const block = (await poll(() => c.activeWindow()?.focused_block_id, 10000))!;
+    await poll(() => c.panes()[block], 10000);
+    await c.sleep(2500);
+    const ta = await poll(() => document.querySelector<HTMLTextAreaElement>(`[data-block="${block}"] textarea.xterm-helper-textarea`) ?? document.querySelector<HTMLTextAreaElement>(".xterm-helper-textarea"), 5000);
+    ck("pane has its text box", !!ta);
+    if (!ta) return;
+    ta.focus();
+    const compose = async (text: string, during?: () => Promise<void>) => {
+      // As an IME does: the composed text goes after what the box already holds.
+      const base = ta.value;
+      ta.dispatchEvent(new CompositionEvent("compositionstart", { data: "", bubbles: true }));
+      let typed = "";
+      for (const ch of ["z", "zh", "zho", "zhon", "zhong"]) {
+        typed = ch;
+        ta.value = base + typed;
+        ta.dispatchEvent(new KeyboardEvent("keydown", { key: "Process", keyCode: 229, bubbles: true, cancelable: true }));
+        ta.dispatchEvent(new CompositionEvent("compositionupdate", { data: typed, bubbles: true }));
+        ta.dispatchEvent(new InputEvent("input", { data: typed, inputType: "insertCompositionText", isComposing: true, bubbles: true }));
+        await c.sleep(40);
+      }
+      if (during) await during();
+      ta.value = base + text;
+      ta.dispatchEvent(new CompositionEvent("compositionupdate", { data: text, bubbles: true }));
+      ta.dispatchEvent(new CompositionEvent("compositionend", { data: text, bubbles: true }));
+      ta.dispatchEvent(new InputEvent("input", { data: text, inputType: "insertFromComposition", bubbles: true }));
+      await c.sleep(300);
+    };
+    const waitText = async (s: string) => {
+      for (let i = 0; i < 50; i++) {
+        if ((await screenText()).includes(s)) return true;
+        await c.sleep(100);
+      }
+      return false;
+    };
+    const screenText = async () => {
+      const f = await rex.call<any>(c.server, "com.superlogical.terminal.format", { session_id: sid, block_id: block, args: { format: "text", trim: true } }).catch(() => ({}));
+      return (f.content ?? "") as string;
+    };
+    await compose("中文");
+    const got = await waitText("中文");
+    ck("composed Chinese reaches the shell", !!got, (await screenText()).slice(-200));
+    await compose("再来");
+    ck("a second composition arrives too", await waitText("再来"), (await screenText()).slice(-200));
+    // Meanwhile: a notice, the stuck check, a status record — the composition keeps the focus.
+    let focusKept = true;
+    await compose("输入", async () => {
+      notify("Something happened", "info", { key: "ime-test" });
+      await stuck.tick().catch(() => {});
+      await c.sleep(1200);
+      focusKept = document.activeElement === ta;
+    });
+    ck("a notice and background checks during composing keep the focus", focusKept, document.activeElement?.outerHTML.slice(0, 120));
+    const got2 = await waitText("输入");
+    ck("…and the text still arrives", !!got2, (await screenText()).slice(-200));
+    for (const x of toasts.filter((t: any) => t.key === "ime-test")) dismiss(x.id);
+    // A program with the kitty keyboard protocol on (Claude Code turns it on): composed text must still arrive as text.
+    const js = 'process.stdout.write(process.argv[1]);process.stdin.setRawMode(true);process.stdin.on("data",b=>{if(b[0]===3){process.stdout.write("\\x1b[<u\\x1b[>4;0m");process.exit(0)}console.log("GOT"+process.argv[2]+" "+JSON.stringify(b.toString()))})';
+    // Clear what the compositions above left on the command line.
+    await rex.call(c.server, "com.superlogical.terminal.write", { session_id: sid, block_id: block, args: { data: "\x03" } });
+    await c.sleep(800);
+    let n = 0;
+    for (const [name, on] of [["kitty 1", "\x1b[>1u"], ["kitty 31", "\x1b[>31u"], ["modifyOtherKeys 2", "\x1b[>4;2m"]] as const) {
+      n++;
+      await rex.call(c.server, "com.superlogical.terminal.write", { session_id: sid, block_id: block, args: { data: `$j='${js}'; node -e $j "${on.replace(/\x1b/g, "`e")}" ${n}\r` } });
+      await c.sleep(1800);
+      ta.focus();
+      await compose("汉字");
+      const ok = await waitText(`GOT${n} "汉字"`);
+      ck(`with ${name}: composed text arrives as text`, ok, (await screenText()).slice(-300));
+      await rex.call(c.server, "com.superlogical.terminal.write", { session_id: sid, block_id: block, args: { data: "\x03" } });
+      await c.sleep(800);
+    }
+  } finally {
+    await destroy(c, sid);
+  }
+  r.pass = Object.values(r.checks as any).every(Boolean);
+}
+
+/** e-notify: an agent finishing is told (in the app when the window is in front, as made to
+ * look here), and one that says it works while its screen stands still is marked and told once. */
+async function notifyTest(c: CtxE, out: Out) {
+  const r: Out = { checks: {} };
+  out.notify = r;
+  const ck = (name: string, ok: boolean, detail?: unknown) => (((r.checks as any)[name] = ok), detail !== undefined && ((r as any)[name] = detail));
+  const w = window as any;
+  w.__rexAlerts = [];
+  w.__rexNotifyResult = "focused";
+  // One block works, then finishes; the other works and keeps saying so.
+  const ps = (s: string) =>
+    `$e=[char]27; Start-Sleep 1; Write-Host -NoNewline ($e+']7501;state=working:app=claude-code'+$e+'\\'); Start-Sleep ${s === "done" ? 4 : 1}; ${s === "done" ? "Write-Host -NoNewline ($e+']7501;state=done:app=claude-code'+$e+'\\');" : ""} Start-Sleep 600`;
+  const res = await rex.call(c.server, "session.create", {
+    label: "rex4w-test-e-notify",
+    initial_windows: ["done", "stay"].map((s) => ({ layout: { block: { flavor: SHELL, options: { shell: "none", command: ["powershell.exe", "-NoProfile", "-Command", ps(s)] } } } })),
+  });
+  const sid: string = res.session_id;
+  const [b1, b2] = res.initial_windows.map((x: any) => x.block_ids[0] as string);
+  const realRead = stuck.read,
+    realNow = stuck.now;
+  let home = "";
+  try {
+    await c.refreshSessions(c.server);
+    ck("normalize: timers and spinners don't count", normalizeScreen("✻ Thinking… (12s · 3.4k tokens)\n  esc to interrupt") === normalizeScreen("✶ Thinking… (75s · 9.1k tokens)\n  esc to interrupt"));
+    ck("normalize: new text counts", normalizeScreen("Running tests") !== normalizeScreen("Tests passed"));
+    // Finished: told, in the app, since the window is "in front" and the pane isn't on screen.
+    const fin = await until(() => w.__rexAlerts.some((a: any) => a.block === b1 && a.title === "Finished"), 20000);
+    ck("agent finished: told", fin, w.__rexAlerts);
+    const toast = toasts.find((t: any) => t.key === `alert:${c.server}|${sid}|${b1}`);
+    ck("…in the app when the window is in front, with Show", !!toast && toast.action?.label === "Show", toast?.text);
+    ck("…naming the agent and session", !!toast?.text?.includes("claude-code") && !!toast?.text?.includes("rex4w-test-e-notify"), toast?.text);
+    // A click on it, anywhere: that session, tab and pane, with the keyboard in it.
+    const other = await rex.call(c.server, "session.create", { label: "rex4w-test-e-notify2", initial_windows: [{ layout: { block: { flavor: SHELL, options: {} } } }] });
+    home = other.session_id as string;
+    await c.refreshSessions(c.server);
+    await c.openSession(c.server, { session_id: home, label: "" });
+    await until(() => c.current()?.session_id === home && !!c.activeWindow(), 8000);
+    const there = (b: string) => c.current()?.session_id === sid && c.activeWindow()?.focused_block_id === b && document.activeElement?.closest<HTMLElement>(".pane")?.dataset.block === b;
+    await tick();
+    document.querySelector<HTMLElement>(`[data-toast="alert:${c.server}|${sid}|${b1}"] .text`)?.click();
+    ck("click on the notice: goes to that session, tab and pane", await until(() => there(b1), 10000), { at: c.current(), w: c.activeWindow()?.focused_block_id, b1 });
+    ck("…and the notice is gone", !toasts.some((t: any) => t.key === `alert:${c.server}|${sid}|${b1}`));
+    // The same from a Windows notification (its click made up; none is shown): another tab of the
+    // session that is open, then from another session.
+    await invoke("rex_notify_click", { target: { server: c.server, session_id: sid, block_id: b2 } });
+    ck("click on a Windows notification: another tab of this session", await until(() => there(b2), 10000), c.activeWindow()?.focused_block_id);
+    await c.openSession(c.server, { session_id: home, label: "" });
+    await until(() => c.current()?.session_id === home && !!c.activeWindow(), 8000);
+    await invoke("rex_notify_click", { target: { server: c.server, session_id: sid, block_id: b1 } });
+    ck("click on a Windows notification: from another session", await until(() => there(b1), 10000), { at: c.current(), w: c.activeWindow()?.focused_block_id });
+    await c.openSession(c.server, { session_id: home, label: "" });
+    await until(() => c.current()?.session_id === home && !!c.activeWindow(), 8000);
+    // Maybe stuck: the same screen (digits aside) for 10 minutes while working.
+    await until(() => progs.get(c.server, sid, b2)?.state === "working", 10000);
+    let t = 1_000_000;
+    let screen = "● Bash(cargo test)\n  ⎿ Running… (12s)\n✻ Working… (3m 12s · esc to interrupt)";
+    stuck.read = async (_s, x, b) => (x === sid && b === b2 ? screen : `${Math.random()}`);
+    stuck.now = () => t;
+    setSetting("agents.stuckMinutes", 10);
+    await stuck.tick();
+    t += 5 * 60_000;
+    screen = screen.replace("12s", "41s").replace("3m 12s", "8m 41s");
+    await stuck.tick();
+    ck("5 minutes, only the timers moved: not yet", !stuck.has(c.server, sid, b2));
+    t += 6 * 60_000;
+    await stuck.tick();
+    ck("11 minutes: marked", stuck.has(c.server, sid, b2));
+    ck("…and told once", w.__rexAlerts.filter((a: any) => a.block === b2 && a.title === "Maybe stuck").length === 1, w.__rexAlerts.map((a: any) => a.title));
+    await tick();
+    ck("…shown in the sidebar", !!document.querySelector("[data-stuck]"));
+    t += 60_000;
+    await stuck.tick();
+    ck("…not told again", w.__rexAlerts.filter((a: any) => a.block === b2 && a.title === "Maybe stuck").length === 1);
+    screen += "\n● Tests passed";
+    await stuck.tick();
+    ck("new output: not marked any more", !stuck.has(c.server, sid, b2));
+    setSetting("agents.stuckMinutes", 0);
+    t += 30 * 60_000;
+    await stuck.tick();
+    ck("setting 0: never", !stuck.has(c.server, sid, b2));
+  } finally {
+    stuck.read = realRead;
+    stuck.now = realNow;
+    setSetting("agents.stuckMinutes", 10);
+    delete w.__rexNotifyResult;
+    for (const x of toasts.filter((t: any) => String(t.key ?? "").startsWith("alert:"))) dismiss(x.id);
+    if (home) await destroy(c, home);
+    await destroy(c, sid);
+  }
+  r.pass = Object.values(r.checks as any).every(Boolean);
+}
+
 /** e-updates: the Rex update reminder, from made-up manifests (no network, no OS notification). */
 async function rexUpdatesTest(c: CtxE, out: Out) {
   const r: Out = { checks: {} };
@@ -694,8 +1058,11 @@ export async function autotestE(name: string, out: Out, c: CtxE) {
   if (want("restore")) await restoreKept(c, out).catch((e) => (out.restoreKeptError = `${e}`));
   if (want("agenttabs")) await agentTabs(c, out).catch((e) => (out.agentTabsError = `${e}`));
   if (want("updates")) await rexUpdatesTest(c, out).catch((e) => (out.updatesError = `${e}`));
+  if (want("notify")) await notifyTest(c, out).catch((e) => (out.notifyError = `${e}`));
+  if (want("ime")) await imeTest(c, out).catch((e) => (out.imeError = `${e}`));
+  if (want("bcast")) await bcastTest(c, out).catch((e) => (out.bcastError = `${e}`));
   // Uses the real clipboard: only when asked for by name.
   if (name === "e-copy") await copyTest(c, out).catch((e) => (out.copyError = `${e}`));
-  const parts = ["titles", "theme", "dash", "clients", "kinds", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);
+  const parts = ["titles", "theme", "dash", "clients", "kinds", "notify", "ime", "bcast", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);
   out.pass = parts.length > 0 && parts.every(Boolean);
 }

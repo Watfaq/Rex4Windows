@@ -121,6 +121,15 @@ export async function autotestL(name: string, out: Out, c: CtxL) {
     check(r, "a click with mouse reporting on", opened.length === m + 1, opened.slice(m));
     await new Promise<void>((res) => term.write("\x1b[?1006l\x1b[?1000l", res));
     r.opened = opened;
+    // A program that fills the whole screen without a line break: every row continues the one
+    // before, and the buffer goes round. The mouse over it once froze the window for good.
+    await new Promise<void>((res) => term.write("\x1b[?1049h\x1b[H" + "x".repeat(term.cols * term.rows * 2), res));
+    let wrapped2 = 0;
+    for (let y = 0; y < buf.length; y++) if (term.buffer.active.getLine(y)?.isWrapped) wrapped2++;
+    const t0 = performance.now();
+    await click({ x: 5, y: 5 }, false);
+    check(r, "a screen full of one line doesn't hang the mouse", wrapped2 === term.rows && performance.now() - t0 < 2000, { wrapped2, rows: term.rows, ms: performance.now() - t0 });
+    await new Promise<void>((res) => term.write("\x1b[?1049l", res));
   } finally {
     setLinkOpener(null);
     const failed = r.failed?.length ?? 0;

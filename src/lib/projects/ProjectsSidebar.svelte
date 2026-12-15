@@ -21,6 +21,7 @@
   import { status as progs, worst, type ProgState } from "$lib/status.svelte";
   import { blocksOf, moveToSessionItems } from "$lib/moves";
   import { startDrag } from "$lib/drag.svelte";
+  import { stuck } from "$lib/stuck.svelte";
   import { procs, windowTitle } from "$lib/procinfo.svelte";
   import { tabOrigin } from "$lib/tabOrigin.svelte";
   import { projects, sortedProjects, hostSessions, hostCurrent, moveProject, renameProject, removeProject, togglePin, type Project, type ProjectHost } from "./registry.svelte";
@@ -38,7 +39,9 @@
     onreveal: (host: ProjectHost) => unknown;
     /** One more session in the project's folder. */
     /** mode: "auto" (a worktree if the setting says so), "main" (the main checkout) or "worktree". */
-    onnewsession?: (project: Project, host: ProjectHost, mode?: "auto" | "main" | "worktree") => unknown;
+    onnewsession?: (project: Project, host: ProjectHost, mode?: "auto" | "main" | "worktree" | "quick", program?: "terminal" | "claude") => unknown;
+    /** project id → what is being made for it ("Making worktree…"), shown as a row until it's there. */
+    pending?: Record<string, string>;
     /** Open a session and show one of its tabs. */
     ontab?: (server: string, session: Session, window_id: string) => unknown;
     /** One more tab in a session, where its last used pane is. */
@@ -46,7 +49,7 @@
     /** Close a tab (the middle button or the tab menu), as the tab strip does. */
     onclosetab?: (server: string, session: Session, window_id: string) => unknown;
   };
-  let { servers, sessions, current, currentView = null, sessionRow, onopen, onopenproject, onanotherhost, onreveal, onnewsession, ontab, onnewtab, onclosetab }: Props = $props();
+  let { servers, sessions, current, currentView = null, pending = {}, sessionRow, onopen, onopenproject, onanotherhost, onreveal, onnewsession, ontab, onnewtab, onclosetab }: Props = $props();
   /** `${server}|${window_id}`: the tab row whose menu is open, or which is being renamed. */
   let tabMenu = $state<string | null>(null);
   let tabRenaming = $state<string | null>(null);
@@ -68,6 +71,14 @@
   }
 
   let menu = $state<string | null>(null);
+  /** The + on a project: a small menu, worktree or main checkout, Terminal or Claude. */
+  let newMenu = $state<string | null>(null);
+  const NEW_KINDS = [
+    { kind: "worktree:terminal", label: "New worktree · Terminal", icon: "branch" },
+    { kind: "worktree:claude", label: "New worktree · Claude", icon: "prog-agent" },
+    { kind: "main:terminal", label: "Main checkout · Terminal", icon: "terminal" },
+    { kind: "main:claude", label: "Main checkout · Claude", icon: "prog-agent" },
+  ] as const;
   let sortMenu = $state(false);
   let renaming = $state<string | null>(null);
 
@@ -256,7 +267,7 @@
         onclick={() => ontab?.(server, s, w.window_id)}
         onauxclick={(e) => e.button === 1 && (e.preventDefault(), closeTabRow(server, s, w.window_id))}
         oncontextmenu={(e) => (e.preventDefault(), e.stopPropagation(), (tabMenu = key))}
-        ondblclick={() => (tabRenaming = key)}><Icon name={tabOrigin.isAgent(server, w) ? "prog-agent" : "terminal"} size={12} /><span class="sl">{tabLabel(server, s.session_id, v, i)}</span><ProgDot state={progs.of(server, s.session_id, blocksOf(w))} /></button
+        ondblclick={() => (tabRenaming = key)}><Icon name={tabOrigin.isAgent(server, w) ? "prog-agent" : "terminal"} size={12} /><span class="sl">{tabLabel(server, s.session_id, v, i)}</span>{#if stuck.anyIn(server, s.session_id, blocksOf(w))}<span class="stuck" data-stuck title="Says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.of(server, s.session_id, blocksOf(w))} /></button
       >
     {/if}
     {#if tabMenu === key}
@@ -355,10 +366,15 @@
               class:shown={open || r.hosts.some((x) => x.all.some((s) => isCurrent(x.h.server, s)))}
               role="button"
               tabindex="-1"
-              title={settings["projects.worktree"] ? "New session in a worktree of its own (Shift+click: in the main checkout)" : "New session (Shift+click: in a worktree of its own)"}
+              title="New session: in a worktree of its own or the main checkout, with a terminal or Claude"
               data-new-session
               onpointerdown={(e) => e.stopPropagation()}
-              onclick={(e) => (e.stopPropagation(), onnewsession(r.p, main, e.shiftKey ? (settings["projects.worktree"] ? "main" : "worktree") : "auto"))}><Icon name="add" size={12} /></span
+              onclick={(e) => {
+                e.stopPropagation();
+                // Shift+click: at once, as before (the other place than the setting's).
+                if (e.shiftKey) onnewsession(r.p, main, settings["projects.worktree"] ? "main" : "worktree");
+                else newMenu = r.p.id;
+              }}><Icon name="add" size={12} /></span
             >
           {/if}
           <ProgDot state={alert(r.hosts.flatMap((x) => sessState(x.h.server, x.all)))} />
@@ -384,6 +400,28 @@
           align="left"
           label="Project"
         />
+        {#if onnewsession && main}
+          <Menu
+            items={NEW_KINDS.map((k) => ({
+              label: k.label,
+              icon: k.icon,
+              checked: settings["projects.newKind"] === k.kind,
+              run: () => {
+                setSetting("projects.newKind", k.kind);
+                const [where, prog] = k.kind.split(":") as ["worktree" | "main", "terminal" | "claude"];
+                onnewsession(r.p, main, where === "worktree" ? "quick" : "main", prog);
+              },
+            }))}
+            open={newMenu === r.p.id}
+            onclose={() => (newMenu = null)}
+            initial={Math.max(0, NEW_KINDS.findIndex((k) => k.kind === settings["projects.newKind"]))}
+            align="right"
+            label="New session"
+          />
+        {/if}
+      {/if}
+      {#if pending[r.p.id]}
+        <ul class="sessions"><li class="dim pending" data-new-pending><span class="spin"></span>{pending[r.p.id]}</li></ul>
       {/if}
       {#if open}
         {#if r.hosts.length > 1}
@@ -689,4 +727,30 @@
   }
   .host + :global(.sessions) {
     padding-left: 28px;
-  }</style>
+  }  .stuck {
+    color: var(--warning, #c27c0e);
+    font-size: 11px;
+    font-weight: var(--fw-semibold);
+    flex: none;
+  }
+  .pending {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding-left: 26px;
+  }
+  .spin {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    border-right-color: transparent;
+    animation: spin 0.8s steps(10) infinite;
+    flex: none;
+  }
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+</style>

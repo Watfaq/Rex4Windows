@@ -25,7 +25,7 @@ export function isWslPane(server: string, session: string, block: string): boole
 
 export function blockKind(server: string, session: string, block: string): Kind {
   const fg = procs.info[`${server}|${session}|${block}`]?.fg;
-  const app = status.get(server, session, block)?.app;
+  const app = status.get(server, session, block)?.app ?? status.appOf(server, session, block);
   if (isWslPane(server, session, block) && (!fg || isWsl(progName(fg)))) {
     // An agent inside WSL still names itself through its status.
     const k = progKind("", app);
@@ -41,7 +41,8 @@ const isAgent = (k: Kind) => ["claude", "gemini", "copilot", "cursor"].includes(
 export function sessionKind(server: string, session: string): Kind {
   const prefix = `${server}|${session}|`;
   let best: Kind | null = null;
-  for (const key of Object.keys(procs.info)) {
+  // Also panes only known by the status their program reported.
+  for (const key of new Set([...Object.keys(procs.info), ...Object.keys(status.apps)])) {
     if (!key.startsWith(prefix)) continue;
     const k = blockKind(server, session, key.slice(prefix.length));
     if (isAgent(k)) return k;

@@ -93,6 +93,6 @@
     border-radius: 50%;
     border: 2.5px solid var(--accent);
     border-right-color: transparent;
-    animation: rex-spin 0.8s linear infinite;
+    animation: rex-spin 0.8s steps(10) infinite;
   }
 </style>

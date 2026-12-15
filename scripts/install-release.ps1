@@ -11,5 +11,7 @@ Get-Process rex4windows -ErrorAction SilentlyContinue | Where-Object { $_.Path -
 Start-Sleep 1
 if (Test-Path $dst) { Copy-Item $dst "$dst.prev" -Force }
 Copy-Item $src $dst -Force
-Start-Process $dst
+# Through Explorer, so it gets Windows' own environment: started from Git Bash it would inherit that
+# PATH, find Git's ssh.exe first, and no ssh server would connect.
+explorer.exe $dst
 "Installed and started $dst"

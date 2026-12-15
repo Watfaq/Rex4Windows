@@ -13,6 +13,7 @@
 // finished > idle. A program that exited shows finished (exit 0) or failed.
 import { invoke } from "@tauri-apps/api/core";
 import { rex } from "./rex";
+import { procs } from "./procinfo.svelte";
 
 export type ProgState = "waiting" | "failed" | "working" | "finished" | "idle";
 
@@ -82,11 +83,27 @@ class StatusStore {
   private records: Record<string, Record<string, Rec>> = {};
   private exits: Record<string, number> = {};
   describe: Describe = (_s, session, block) => ({ session, block });
-  /** Called with every transition into waiting or failed. */
+  /** Called with every transition into waiting or failed, and an agent's from working to done. */
   onAlert: ((server: string, session: string, block: string, st: BlockStatus) => void) | null = null;
 
   get(server: string, session: string, block: string): BlockStatus | undefined {
     return this.blocks[k(server, session, block)];
+  }
+  /** The program that reported a status in a block, idle ones too (Claude Code waiting at its
+   * prompt is idle): how a pane in WSL or over ssh is known to run Claude Code. */
+  apps = $state<Record<string, string>>({});
+  appOf(server: string, session: string, block: string): string | undefined {
+    return this.apps[k(server, session, block)];
+  }
+
+  /** What the program itself last said, without its background tasks (Claude Code reports each
+   * background shell as a record of its own, "working" for as long as it runs). Waiting for an
+   * answer counts whoever asks. */
+  ownState(server: string, session: string, block: string): ProgState {
+    const key = k(server, session, block);
+    const recs = this.records[key] ?? {};
+    if (Object.values(recs).some((r) => recState(r.state) === "waiting")) return "waiting";
+    return recs[""] ? recState(recs[""].state) : (this.blocks[key]?.state ?? "idle");
   }
 
   /** Most urgent state among some blocks of a session. */
@@ -116,6 +133,9 @@ class StatusStore {
   private set(server: string, session: string, block: string, alert: boolean) {
     const key = k(server, session, block);
     const next = summarize(Object.values(this.records[key] ?? {}), this.exits[key]);
+    const app = this.exits[key] === undefined ? Object.values(this.records[key] ?? {}).map((r) => r.effective_app ?? r.app).find(Boolean) : undefined;
+    if (app && this.apps[key] !== app) this.apps[key] = app;
+    else if (!app && key in this.apps) delete this.apps[key];
     const prev = this.blocks[key];
     // Time since the state changed: keep it while the state stays the same.
     next.since = prev?.state === next.state ? (prev.since ?? next.since) : (next.since ?? Date.now());
@@ -123,10 +143,11 @@ class StatusStore {
     else if (!prev || prev.state !== next.state || prev.detail !== next.detail || prev.app !== next.app) this.blocks[key] = next;
     if (alert && (next.state === "waiting" || next.state === "failed") && prev?.state !== next.state)
       this.onAlert?.(server, session, block, next);
+    else if (alert && next.state === "finished" && prev?.state === "working" && next.app) this.onAlert?.(server, session, block, next);
   }
 
   private forget(prefix: string) {
-    for (const map of [this.records, this.exits, this.labels] as Record<string, unknown>[])
+    for (const map of [this.records, this.exits, this.labels, this.apps] as Record<string, unknown>[])
       for (const key of Object.keys(map)) if (key.startsWith(prefix)) delete map[key];
     for (const key of Object.keys(this.blocks)) if (key.startsWith(prefix)) delete this.blocks[key];
   }
@@ -157,6 +178,8 @@ class StatusStore {
       );
       const blocks = (r.blocks ?? []).filter((b) => (b.creator_name ?? "").startsWith("com.superlogical.terminal"));
       for (const b of blocks) this.labels[k(server, session, b.block_id)] = b.label;
+      // What runs there too, opened or not: an idle Claude Code sends no event that would tell.
+      for (const b of blocks) procs.ensure(server, session, b.block_id);
       await Promise.all(blocks.map((b) => this.loadBlock(server, session, b.block_id)));
     } catch {
       // The session went away.
@@ -230,9 +253,10 @@ class StatusStore {
 
 export const status = new StatusStore();
 
-/** Toast for a transition, unless the window has focus (decided in Rust). */
-export function notify(title: string, body: string) {
-  return invoke<string>("rex_notify", { title, body }).catch((e) => `error: ${e}`);
+/** Toast for a transition, unless the window has focus (decided in Rust). A click on it goes to
+ * `target` (the "rex-tray-open" event). */
+export function notify(title: string, body: string, target?: { server: string; session_id: string; block_id: string | null }) {
+  return invoke<string>("rex_notify", { title, body, target: target ?? null }).catch((e) => `error: ${e}`);
 }
 
 export type TrayItem = { label: string; server: string; session_id: string; block_id: string | null };

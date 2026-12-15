@@ -156,7 +156,8 @@ class ProcStore {
   ensure(server: string, session: string, block: string) {
     const key = k(server, session, block);
     this.loadPlatform(server);
-    if (this.info[key] || this.pending.has(key)) return;
+    // A title or directory event alone doesn't say what runs there: read it all the same.
+    if (this.info[key]?.fg !== undefined || this.pending.has(key)) return;
     this.pending.add(key);
     rex
       .call<{ foreground?: Proc | null; child?: Proc | null; home?: string; ancestors?: Proc[] | null }>(server, "com.superlogical.terminal.process", {

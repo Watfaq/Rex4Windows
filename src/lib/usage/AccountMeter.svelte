@@ -1,22 +1,22 @@
 <script lang="ts">
-  // One Claude account's quota in the sidebar, above the bottom bar: the
-  // 5-hour window's spend and reset countdown, and the weekly reset. The quota
-  // is the account's, so this is shown once, merged over every connected host
-  // signed in to it, not under each server. Hover or click for the detail.
+  // One Claude account's quota in the sidebar, above the bottom bar: how much of
+  // the 5-hour and the weekly window is used and when each resets, the official
+  // numbers as Claude Code was told them (claude.officialOf). The quota is the
+  // account's, so this is shown once, not under each server. Hover or click for the detail.
   import { tick } from "svelte";
   import Icon from "../ui/Icon.svelte";
   import ClaudeWindows from "./ClaudeWindows.svelte";
   import { popover } from "../ui/popover.svelte";
   import { claude, type AccountUsage } from "./claude.svelte";
-  import { countdown, fmtCost } from "./format";
+  import { ago, countdown } from "./format";
 
   type Props = { acc: AccountUsage; label: (id: string) => string; ondashboard?: () => void };
   let { acc, label, ondashboard }: Props = $props();
 
   const now = $derived(claude.now);
-  const resets = $derived(claude.resetsOf(acc));
-  const five = $derived(resets.find((r) => r.kind === "5h"));
-  const week = $derived(resets.find((r) => r.kind === "weekly"));
+  const official = $derived(claude.officialOf(acc));
+  const read = $derived(Math.max(0, ...official.map((o) => o.at)));
+  const old = $derived(now - read > 10 * 60e3);
   let open = $state(false);
   let root = $state<HTMLElement>();
   let card = $state<HTMLElement>();
@@ -59,26 +59,24 @@
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="am" bind:this={root} onmouseenter={enter} onmouseleave={leave} data-account-meter={acc.account?.uuid ?? ""}>
   <button class="line" class:open aria-expanded={open} aria-label="Claude usage" onclick={() => (open ? (open = false) : show())}
-    title="Claude account{acc.account?.email ? ` ${acc.account.email}` : ''}: usage from {acc.hosts.length} connected device{acc.hosts.length === 1 ? '' : 's'}">
-    <span class="r">
-      <Icon name="spark" size={12} />
-      <span class="k">5h</span>
-      {#if five}
-        {#if five.totals}<span class="c" data-five-cost={five.totals.cost.toFixed(4)}>{fmtCost(five.totals.cost)}</span>{/if}
-        <span class="grow"></span>
-        <span class="t">resets <b>{countdown(five.end - now)}</b></span>
-      {:else}
-        <span class="grow"></span><span class="t">not running</span>
+    title="Claude account{acc.account?.email ? ` ${acc.account.email}` : ''}: official usage{read ? `, updated ${ago(now - read)}` : ' not known yet'}">
+    {#each [{ key: "5h", name: "5h" }, { key: "weekly", name: "Week" }] as w, i (w.key)}
+      {@const o = official.find((x) => x.kind === w.key)}
+      {#if o || !i}
+        <span class="r" class:w={i > 0}>
+          {#if !i}<Icon name="spark" size={12} />{/if}
+          <span class="k">{w.name}</span>
+          {#if o && !o.over}
+            <span class="c" data-line-pct={o.pct}>{Math.round(o.pct)}%</span>
+            <span class="grow"></span>
+            <span class="t">resets <b>{countdown(o.end - now)}</b></span>
+          {:else}
+            <span class="grow"></span><span class="t">{o ? "new window" : "not known yet"}</span>
+          {/if}
+        </span>
       {/if}
-    </span>
-    {#if week}
-      <span class="r w">
-        <span class="k">Week</span>
-        {#if week.totals}<span class="c">{fmtCost(week.totals.cost)}</span>{/if}
-        <span class="grow"></span>
-        <span class="t">resets <b>{countdown(week.end - now)}</b></span>
-      </span>
-    {/if}
+    {/each}
+    {#if read && old}<span class="r w"><span class="t" data-line-old>updated {ago(now - read)}</span></span>{/if}
   </button>
   {#if open}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
@@ -91,7 +89,7 @@
       </header>
       <section><ClaudeWindows acc={acc} compact {label} /></section>
       <footer>
-        <span>Costs at API list prices</span>
+        <span></span>
         <span class="grow"></span>
         {#if ondashboard}<button class="link" onclick={() => ((open = false), ondashboard?.())}>Agents &amp; usage <Icon name="chevron-right" size={12} /></button>{/if}
       </footer>

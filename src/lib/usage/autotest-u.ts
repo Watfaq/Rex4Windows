@@ -16,7 +16,8 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { rex, leaves, type Win } from "../rex";
 import { setSetting, settingsReady, type ThemePref } from "../settings.svelte";
 import { resources } from "./resources.svelte";
-import { claude, matchPanes, type Summary, type USession } from "./claude.svelte";
+import { placeName, newerUse, claude, matchPanes, type Summary, type USession } from "./claude.svelte";
+import { openSettings, ui } from "../settings.svelte";
 import { visibility } from "./poll.svelte";
 import { paneIndex } from "./panes.svelte";
 import { parseResetText, tokensOf } from "./format";
@@ -257,8 +258,32 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
   // ---- 6. hover card and dashboard
   ok("server rows: no Claude quota", !document.querySelector('[data-meter] [data-window], [data-meter] .r2'));
   ok("sidebar: one account meter", await until(() => document.querySelectorAll("[data-account-meter]").length === 1, 8000, sleep));
+  // The official use: what the status line script keeps, the newest over the account's machines.
+  {
+    const s = (iso: string) => Z(iso) / 1000;
+    const keep = async (o: object) => {
+      await invoke("rex_write_text_file", { path: `${root}\\rex4w-usage.json`, contents: JSON.stringify(o) + "\n" });
+      await claude.refresh("local");
+      await claude.refresh("shell:test");
+    };
+    const at = NOW / 1000 - 30;
+    ok("official: none yet, said so", claude.officialOf(claude.accountOf("local")!).length === 0);
+    await keep({ host: "pc", five_hour: { used_percentage: 43.6, resets_at: s("2026-12-07T18:00:00Z"), at }, seven_day: { used_percentage: 81, resets_at: s("2026-12-11T08:00:00Z"), at } });
+    const o = claude.officialOf(claude.accountOf("local")!);
+    report.official = o;
+    ok("official: read, here and over a shell", o.length === 2 && o[0].pct === 43.6 && o[0].end === Z("2026-12-07T18:00:00Z") && o[1].pct === 81 && claude.hosts["shell:test"].sum?.official?.five_hour?.used_percentage === 43.6);
+    const w = (used_percentage: number, resets_at: number, at: number) => ({ used_percentage, resets_at, at });
+    ok("official: the newest wins, not an idle session's old number", newerUse(w(5, 20000, 1), w(90, 2000, 9)) && !newerUse(w(40, 2000, 9), w(43, 2030, 1)) && newerUse(w(43, 2000, 9), w(43, 2000, 1)));
+    ok("official: it is the main number", await until(() => [...document.querySelectorAll<HTMLElement>("[data-account-meter] [data-line-pct]")].map((x) => x.textContent).join() === "44%,81%", 4000, sleep));
+    ok("official: fresh, so no age on the line", !document.querySelector("[data-line-old]"));
+    claude.clock = { now: NOW + 25 * 60e3, dayStart: DAY_START };
+    ok("official: old numbers say since when", await until(() => /updated 25m ago/.test(document.querySelector("[data-line-old]")?.textContent ?? ""), 4000, sleep));
+    claude.clock = { now: NOW, dayStart: DAY_START };
+  }
   const line1 = document.querySelector<HTMLElement>(`[data-account-meter="${ACCOUNT}"] .line`);
   line1?.click();
+  ok("card: official first, the estimate folded", await until(() => document.querySelectorAll("[data-account-card] [data-official-pct]").length === 2, 4000, sleep) && !document.querySelector("[data-account-card] [data-window]"));
+  document.querySelector<HTMLElement>("[data-account-card] [data-usage-details]")?.click();
   await until(() => !!document.querySelector('[data-account-card] [data-window="5h"] [data-reset]'), 4000, sleep);
   const resetEl = document.querySelector<HTMLElement>('[data-account-card] [data-window="5h"] [data-reset]');
   ok("card: 5h reset shown", resetEl?.dataset.reset === `${Z("2026-12-07T19:00:00Z")}`);
@@ -269,6 +294,8 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
   [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.trim() === "Usage")?.click();
   ok("dashboard: session row with pane", await until(() => document.querySelector<HTMLElement>(`tr[data-usage-session="${SID_A}"]`)?.dataset.pane === fc.block, 8000, sleep));
   ok("dashboard: account card", !!document.querySelector(`.hostcard [data-usage-account="${ACCOUNT}"]`));
+  document.querySelector<HTMLElement>(".hostcard [data-usage-details]")?.click();
+  await sleep(200);
   // shell:test read only replies local already counted, so it has no share of its own.
   ok("dashboard: by device", !!document.querySelector('.hostcard [data-device="local"]') && !document.querySelector('.hostcard [data-device="shell:test"]'));
   // Grouped by project: the session's row sits under its project's header, which folds it.
@@ -316,6 +343,38 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
     ok("group: one tiny alone stays", !groupUsage(rows.filter((r) => !/tiny[123]/.test(r.s.cwd))).some((x) => x.key === "others"));
   }
 
+  // WSL distros are read too, though they are no servers (the test shell stands in for one).
+  {
+    const real = claude.wslIds;
+    ok("wsl: none is read in self-tests", (await real()).length === 0);
+    delete claude.hosts["shell:test"];
+    await invoke("usage_forget", { server: "shell:test" });
+    claude.wslIds = async () => ["shell:test"];
+    claude.kick();
+    ok("wsl: a distro's Claude Code counts in the account", await until(() => (claude.hosts["shell:test"]?.sum?.records ?? 0) > 0 && claude.accountOf("shell:test")?.hosts.length === 2, 40000, sleep));
+    report.wslTick = { ids: await claude.wslIds(), ticks: claude.ticks, host: claude.hosts["shell:test"]?.error, records: claude.hosts["shell:test"]?.sum?.records, hosts: claude.accountOf("shell:test")?.hosts.length, visible: visibility.visible };
+    ok("wsl: its name, all of it read, and when", placeName("wsl:Debian") === "WSL: Debian" && claude.hosts["shell:test"]?.sum?.behind === 0 && Date.now() - (claude.hosts["shell:test"]?.at ?? 0) < 30000);
+    // Settings lists the same places, puts the status line in on a click and takes it out again.
+    const file = `${root}\\settings.json`;
+    const theirs = '{\n  "model": "opus",\n  "statusLine": { "type": "command", "command": "echo mine" }\n}\n';
+    await invoke("rex_write_text_file", { path: file, contents: theirs });
+    openSettings("usage");
+    const row = (id: string) => document.querySelector<HTMLElement>(`[data-official-setup] [data-place="${id}"]`);
+    const is = (id: string, s: string) => until(() => row(id)?.dataset.state === s, 15000, sleep);
+    const settingsNow = async () => (await invoke<any>("usage_statusline", { server: "local" })).state;
+    ok("setup: every place listed, nothing put in by itself", (await is("local", "theirs")) && (await is("shell:test", "theirs")));
+    row("shell:test")?.querySelector("button")?.click();
+    ok("setup: a click puts it in, over a shell", (await is("shell:test", "wrapped")) && (await settingsNow()) === "wrapped");
+    row("shell:test")?.querySelector("button")?.click();
+    ok("setup: and takes it out", (await is("shell:test", "theirs")) && (await settingsNow()) === "theirs");
+    row("local")?.querySelector("button")?.click();
+    ok("setup: this PC too", (await is("local", "wrapped")) && (await settingsNow()) === "wrapped");
+    row("local")?.querySelector("button")?.click();
+    ok("setup: and out again", (await is("local", "theirs")) && (await settingsNow()) === "theirs");
+    ui.settingsOpen = false;
+    claude.wslIds = real;
+  }
+
   // ---- 7. polling stops while the window is hidden
   const w = getCurrentWindow();
   await w.hide();
@@ -343,6 +402,7 @@ async function shot(name: string, report: Record<string, any>, c: Ctx, root: str
   const fx = await writeFixture(root, 420);
   invoke("usage_forget", { server: "local" });
   claude.clock = { now: NOW, dayStart: DAY_START };
+  await invoke("rex_write_text_file", { path: `${root}\\rex4w-usage.json`, contents: JSON.stringify({ host: "pc", five_hour: { used_percentage: 43.6, resets_at: Z("2026-12-07T18:00:00Z") / 1000, at: NOW / 1000 - 30 }, seven_day: { used_percentage: 81, resets_at: Z("2026-12-11T08:00:00Z") / 1000, at: NOW / 1000 - 30 } }) });
   await claude.refresh("local");
   // The test shell stands in for a second machine on the same account.
   await invoke("usage_forget", { server: "shell:test" });
@@ -359,6 +419,8 @@ async function shot(name: string, report: Record<string, any>, c: Ctx, root: str
   } else if (what === "account") {
     await until(() => !!document.querySelector("[data-account-meter] .line"), 15000, c.sleep);
     document.querySelector<HTMLElement>("[data-account-meter] .line")?.click();
+  } else if (what === "setup") {
+    openSettings("usage");
   } else {
     await c.openDash();
     await c.sleep(300);

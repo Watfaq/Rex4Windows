@@ -25,6 +25,8 @@
   import { drag, startDrag, type DragItem, type DropTarget } from "$lib/drag.svelte";
   import { Moves, blocksOf, moveToSessionItems } from "$lib/moves";
   import { rexUpdates } from "$lib/rexUpdates.svelte";
+  import { stuck } from "$lib/stuck.svelte";
+  import { typeInto } from "$lib/termText";
   import { autotestA } from "$lib/autotest-a";
   import { autotestH } from "$lib/autotest-h";
   import CommandPalette, { type ClientAction } from "$lib/CommandPalette.svelte";
@@ -61,6 +63,16 @@
   let searchAllOpen = $state(false);
   let jumpOpen = $state(false);
   let inAutotest = $state(false);
+  // x-boot: started as the user's would be, but nothing is brought back (no programs started).
+  let bootOnly = false;
+  // Uncaught errors since the start (x-boot reports them).
+  const bootErrors: string[] = [];
+  if (typeof window !== "undefined") {
+    window.addEventListener("error", (e) => bootErrors.push(`${e.message} @ ${e.filename}:${e.lineno}`));
+    window.addEventListener("unhandledrejection", (e) => bootErrors.push(`rejection: ${e.reason?.stack ?? e.reason}`));
+    const ce = console.error.bind(console);
+    console.error = (...a: unknown[]) => (bootErrors.push(a.map((x) => (x instanceof Error ? x.stack ?? x.message : String(x))).join(" ").slice(0, 600)), ce(...a));
+  }
   // Templates, remote files, port discovery, pane drawer (src/lib/g).
   import SidePanel, { type SideTab } from "$lib/g/SidePanel.svelte";
   import PrView from "$lib/PrView.svelte";
@@ -80,7 +92,6 @@
   let moreOpen = $state(false);
   // The sidebar session whose right-click menu is open ("server|session_id").
   let sessMenu = $state<string | null>(null);
-  let navTools = $state<NavTools>();
   let clientsBtn = $state<ClientsButton>();
   /** The title bar's "⋯" menu: everything that doesn't need a standing button. */
   const moreItems = (): MenuItem[] => {
@@ -93,7 +104,7 @@
       { label: "Close pane", icon: "pane-close", run: closePane },
       { label: "Reopen closed", icon: "history", keys: "Ctrl+Shift+T", run: undoClose },
       "sep",
-      { label: "Broadcast input…", icon: "broadcast", run: () => navTools?.openBroadcast() },
+      { label: "Broadcast a message…", icon: "broadcast", run: () => bmsg?.show() },
       { label: "Attached clients…", icon: "people", run: () => clientsBtn?.show() },
       { label: "Agents", icon: "agents", run: () => (dashOpen = true) },
       "sep",
@@ -103,13 +114,13 @@
   };
   let templatesOpen = $state(false);
   let templatesDlg = $state<TemplatesDialog>();
-  // Prompts, broadcast input, focus back/forward, cross-host actions.
+  // Prompts, a message to many panes, focus back/forward, cross-host actions.
   import ClientRequests from "$lib/ClientRequests.svelte";
   import MultiRun from "$lib/MultiRun.svelte";
+  import BroadcastMessage from "$lib/BroadcastMessage.svelte";
+  import type { Place as BmPlace, Scope as BmScope } from "$lib/announce.svelte";
   import NavTools from "$lib/NavTools.svelte";
-  import BroadcastToggle from "$lib/BroadcastToggle.svelte";
   import { FocusNav } from "$lib/focusNav.svelte";
-  import { broadcastAll, stopBroadcast, toggleBroadcast, pruneBroadcast } from "$lib/broadcast.svelte";
   import { crossServers } from "$lib/orchestrate";
   import { autotestF } from "$lib/autotestF";
   import ServerMeter from "$lib/usage/ServerMeter.svelte";
@@ -118,7 +129,7 @@
   import { restore } from "$lib/restore.svelte";
   import PaneUsage from "$lib/usage/PaneUsage.svelte";
   import { resources, usageCapable } from "$lib/usage/resources.svelte";
-  import { claude } from "$lib/usage/claude.svelte";
+  import { claude, placeName } from "$lib/usage/claude.svelte";
   import { autotestU } from "$lib/usage/autotest-u";
   // Projects: one folder = one session (src/lib/projects).
   import OpenProject from "$lib/projects/OpenProject.svelte";
@@ -140,6 +151,39 @@
   import { autotestV } from "$lib/autotestV";
   let clientRequests = $state<ClientRequests>();
   let multiRun = $state<MultiRun>();
+  let bmsg = $state<BroadcastMessage>();
+  // Setting autofix.auto: the user's own PRs of this session's Claude Code panes get AutoFix by
+  // themselves when the pane is clear (autofix.autoOn); looked at again as what is known grows.
+  $effect(() => {
+    if (!current || !view || !settings["autofix.auto"]) return;
+    const [srv, sid] = [current.server, current.session_id];
+    const blocks = (view.windows ?? []).flatMap((w) => blocksOf(w)).filter((b) => terminalBlocks.has(b));
+    // Never in the way of the rest of the window: a failure here is only logged.
+    try {
+      const prsHere = prs.ofPanes(srv, sid, blocks).map((p) => `${p.pr.url}:${p.pr.state}:${p.pr.author}:${p.why}`).join(",");
+      const me = prs.me[srv];
+      untrack(() => void autofix.autoOn(srv, sid, blocks).catch((e) => console.warn("autofix.autoOn", e)));
+      void prsHere, me;
+    } catch (e) {
+      console.warn("autofix.autoOn", e);
+    }
+  });
+  $effect(() => {
+    if (inAutotest) (window as any).__rexBmsg = bmsg;
+  });
+  /** Where a message to many panes can go: this session, this server's sessions, every connected
+   * server's. Self-tests only ever see their own sessions (rex4w-test-…). */
+  const bmPlaces = (scope: BmScope): BmPlace[] =>
+    servers
+      .filter((s) => s.status === "connected" && (scope === "all" || s.id === current?.server))
+      .map((s) => ({
+        server: s.id,
+        label: s.label,
+        sessions: (sessions[s.id] ?? [])
+          .filter((x) => scope !== "session" || x.session_id === current?.session_id)
+          .filter((x) => !inAutotest || x.label.startsWith("rex4w-test-"))
+          .map((x) => ({ session_id: x.session_id, label: sessionLabel(s.id, x.session_id) })),
+      }));
   const nav = new FocusNav({
     server: () => current?.server ?? null,
     origin: () =>
@@ -147,20 +191,11 @@
     onjump: (server, p) => jumpTo(server, p),
   });
   const tabTerminals = () => (activeWindow ? blocksOf(activeWindow).filter((b) => terminalBlocks.has(b)) : []);
-  $effect(() => {
-    if (current && view) pruneBroadcast(current.server, current.session_id, new Set((view.windows ?? []).flatMap((w) => blocksOf(w))));
-  });
   const featureFActions = (): ClientAction[] => [
     { name: "focus.back", title: "Go Back (focus history)", category: "Navigate", keywords: "previous recent", run: () => nav.back() },
     { name: "focus.forward", title: "Go Forward (focus history)", category: "Navigate", keywords: "next recent", run: () => nav.forward() },
+    { name: "broadcast.message", title: "Broadcast a Message…", category: "Pane", keywords: "all claude many panes message every session server send memory claude.md re-read announce", run: () => bmsg?.show() },
     { name: "servers.run_action", title: "Run Action on Several Servers…", category: "Server", keywords: "orchestrate multi host broadcast", run: () => multiRun?.show() },
-    ...(current
-      ? [
-          { name: "broadcast.tab", title: "Broadcast Input to All Panes in Tab", category: "Pane", keywords: "sync type multiple", run: () => broadcastAll(current!.server, current!.session_id, tabTerminals()) },
-          { name: "broadcast.toggle", title: "Broadcast Input: Add/Remove This Pane", category: "Pane", keywords: "sync type multiple", run: () => activeWindow?.focused_block_id && toggleBroadcast(current!.server, current!.session_id, activeWindow.focused_block_id) },
-          { name: "broadcast.stop", title: "Stop Broadcasting Input", category: "Pane", keywords: "sync off", run: stopBroadcast },
-        ]
-      : []),
   ];
   /** The per-server panel (status, forwards, files, hosts, pairing). */
   let panel = $state<{ server: string; tab: PanelTab; files: string[] } | null>(null);
@@ -192,6 +227,100 @@
   let panes: Record<string, TerminalPane> = {};
   let distros = $state<WslDistro[]>([]);
   let tabMenu = $state(false);
+  // ---- The new-tab menu (the strip's +, a session's New tab row, Ctrl+Shift+N): the focused
+  // pane's folder or a new worktree of its repository, with a terminal or Claude.
+  let newTabOpen = $state(false);
+  /** Whether the folder the menu is for is in a git repository (null: not known yet). */
+  let newTabRepo = $state<boolean | null>(null);
+  /** What is being made ("Making a worktree…"), shown by the strip's +. */
+  let tabPending = $state("");
+  const repoKnown = new Map<string, boolean>();
+  const TAB_KINDS = [
+    { kind: "here:terminal", label: "Current folder · Terminal", icon: "terminal" },
+    { kind: "here:claude", label: "Current folder · Claude", icon: "prog-agent" },
+    { kind: "worktree:terminal", label: "New worktree · Terminal", icon: "branch" },
+    { kind: "worktree:claude", label: "New worktree · Claude", icon: "prog-agent" },
+  ] as const;
+  const tabKinds = $derived(TAB_KINDS.filter((k) => newTabRepo || !k.kind.startsWith("worktree")));
+  /** The focused pane's folder as the server takes it (a WSL pane's as \\wsl.localhost\…). */
+  function hereDir(): string | undefined {
+    const b = activeWindow?.focused_block_id;
+    if (!current) return undefined;
+    let dir = b ? paneDir(current.server, current.session_id, b) : undefined;
+    // A WSL pane that hasn't said its folder shows wsl.exe's Windows one, which isn't where it is.
+    if (dir && !dir.startsWith("/") && b && isWslPane(current.server, current.session_id, b)) dir = undefined;
+    if (dir?.startsWith("/") && b && servers.find((s) => s.id === current!.server)?.kind === "local") {
+      const distro = wslDistroOf(b) ?? wslFromUnc(projectHere?.host.path ?? "")?.distro ?? distros.find((x) => !/^docker-desktop/i.test(x.name))?.name;
+      dir = linuxToLocal(dir, distro ?? undefined) ?? undefined;
+    }
+    return dir ?? projectDir() ?? undefined;
+  }
+  /** A shell like the focused pane's, in its folder. */
+  function hereOptions(): Record<string, unknown> {
+    const b = activeWindow?.focused_block_id;
+    // A WSL pane that said its folder: the same distro there; else the folder found (a WSL one is a WSL shell).
+    if (b && current && isWslPane(current.server, current.session_id, b) && procs.get(current.server, current.session_id, b)?.pwd?.path?.startsWith("/")) return likeFocused();
+    const dir = hereDir();
+    return dir ? shellOptionsAt(dir) : {};
+  }
+  /** Open the menu, once it is known whether a worktree can be made (asked at most 400 ms, then remembered). */
+  async function openNewTabMenu() {
+    tabMenu = false;
+    if (!current) return;
+    const dir = hereDir();
+    const key = `${current.server}|${dir ?? ""}`;
+    newTabRepo = dir ? (repoKnown.get(key) ?? null) : false;
+    if (inAutotest) (window as any).__rexNewTabDir = { dir, pane: activeWindow?.focused_block_id ? paneDir(current.server, current.session_id, activeWindow.focused_block_id) : null, project: projectDir() };
+    if (newTabRepo === null && dir) {
+      const ask = invoke<{ repo: boolean }>("rex_git_status", { server: current.server, path: dir })
+        .then((s) => !!s.repo)
+        .catch(() => false)
+        .then((r) => (repoKnown.set(key, r), r));
+      newTabRepo = await Promise.race([ask, new Promise<null>((ok) => setTimeout(() => ok(null), 400))]);
+      if (newTabRepo === null) void ask.then((r) => (newTabRepo = r));
+    }
+    newTabOpen = true;
+  }
+  /** Start `claude` in the tab that becomes active after `prev`. */
+  async function claudeInNewTab(prev: string | undefined) {
+    for (let t = 0; t < 15000; t += 150) {
+      const w = activeWindow;
+      if (current && w && w.window_id !== prev && w.focused_block_id) {
+        const [srv, sid, b] = [current.server, current.session_id, w.focused_block_id];
+        await new Promise((r) => setTimeout(r, 400));
+        await typeInto(srv, sid, b, "claude", true).catch((e) => notify(`Couldn't start Claude: ${e}`, "error"));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+  }
+  async function pickNewTab(kind: string) {
+    setSetting("tabs.newKind", kind);
+    const [where, prog] = kind.split(":");
+    const prev = activeWindow?.window_id;
+    if (where === "here") {
+      await newTab(hereOptions());
+    } else {
+      if (!current || tabPending) return;
+      const [srv, dir] = [current.server, hereDir()];
+      if (!dir) return;
+      tabPending = "Making a worktree…";
+      try {
+        const w = await invoke<WtMade & { repo: boolean }>("rex_worktree_quick", { server: srv, path: dir }).catch((e) => (notify(`New worktree: ${e}`, "error", { key: "wt-quick" }), null));
+        if (!w) return;
+        if (!w.repo) {
+          notify("Not a git repository: a tab in the current folder", "info");
+          await newTab(hereOptions());
+        } else {
+          await newTab(shellOptionsAt(w.path));
+          notify(w.note ?? `Tab in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success", { key: "wt-quick" });
+        }
+      } finally {
+        tabPending = "";
+      }
+    }
+    if (prog === "claude") await claudeInNewTab(prev);
+  }
   let adding = $state(false);
   let newLabel = $state("");
   let newAddress = $state("");
@@ -249,6 +378,18 @@
     if (c) for (const b of terminalBlocks) procs.ensure(c.server, c.session_id, b);
   });
   /** Show a pane anywhere: switch server/session, then focus the block (and its tab). */
+  /** From a notification or the tray: its session, tab and pane, with the keyboard in it. */
+  async function showPane(server: string, session_id: string, block_id: string | null) {
+    if (!block_id) return jumpTo(server, { session_id });
+    await goToBlock(server, session_id, block_id);
+    // A PR open over the panes would hide it.
+    prs.view = null;
+    for (let i = 0; i < 40; i++) {
+      const ta = document.querySelector<HTMLElement>(`.pane.focused[data-block="${block_id}"] textarea`);
+      if (ta) return ta.focus();
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
   async function goToBlock(server: string, session_id: string, block_id: string) {
     await jumpTo(server, { session_id });
     await rex.call(server, "session.focus_block", { session_id, block_id }).catch((e) => (status = `Focus: ${e}`));
@@ -328,11 +469,39 @@
         ? blockLabel(block)
         : (progs.labels[`${server}|${sid}|${block}`] ?? block.slice(-6)),
   });
+  /** Tell the user about a pane: a Windows notification when the window isn't in front, else an
+   * in-app notice (unless that pane is on screen), with Show to go there. */
+  async function tellAbout(server: string, sid: string, block: string, title: string, body: string, kind: "info" | "warning" | "success" = "info") {
+    // Self-tests can say the window is in front (__rexNotifyResult) and read what was told (__rexAlerts).
+    const r: string = (window as any).__rexNotifyResult ?? (await notifyProg(title, body, { server, session_id: sid, block_id: block }));
+    lastAlert = { server, sid, block, title, body, result: r };
+    if (inAutotest) ((window as any).__rexAlerts ??= []).push({ server, sid, block, title, body, result: r });
+    if (r !== "focused") return;
+    const onScreen = current?.server === server && current.session_id === sid && !!activeWindow && blocksOf(activeWindow).includes(block);
+    if (onScreen) return;
+    notify(body, kind, {
+      title,
+      key: `alert:${server}|${sid}|${block}`,
+      timeout: 12000,
+      go: true,
+      action: { label: "Show", run: () => void showPane(server, sid, block) },
+    });
+  }
+  let lastAlert = $state<unknown>(null);
   progs.onAlert = (server, sid, block, st) => {
     const d = describe(server, sid, block);
     const what = st.app ? `${st.app} in ${d.block}` : d.block;
-    notifyProg(st.state === "waiting" ? "Waiting for input" : "Program failed", `${what} (${d.session})${st.detail ? ` — ${st.detail}` : ""}`);
+    const body = `${what} (${d.session})${st.detail ? ` — ${st.detail}` : ""}`;
+    if (st.state === "waiting" && settings["notifications.waiting"]) void tellAbout(server, sid, block, "Waiting for input", body, "warning");
+    else if (st.state === "failed" && settings["notifications.failed"]) void tellAbout(server, sid, block, "Program failed", body, "warning");
+    else if (st.state === "finished" && settings["notifications.done"]) void tellAbout(server, sid, block, "Finished", body, "success");
   };
+  stuck.onStuck = (server, sid, block, minutes) => {
+    const d = describe(server, sid, block);
+    const st = progs.get(server, sid, block);
+    void tellAbout(server, sid, block, "Maybe stuck", `${st?.app ?? "A program"} in ${d.block} (${d.session}) says it is working, but nothing has changed on its screen for ${minutes} min`, "warning");
+  };
+  progs.describe = describe;
   startPortWatch({ describe, kindOf: (id) => servers.find((s) => s.id === id)?.kind ?? "" });
   /** Park a pane in the drawer (a tab whose last pane it is closes, so the tab goes whole) and show the drawer. */
   const parkPane = (block: string) =>
@@ -489,7 +658,7 @@
   });
 
   function serverLabel(id: string) {
-    return servers.find((s) => s.id === id)?.label ?? id;
+    return servers.find((s) => s.id === id)?.label ?? placeName(id) ?? id;
   }
 
   async function refreshServers() {
@@ -854,22 +1023,77 @@
   // ---- New session in a worktree of its own ("+" on a project; setting projects.worktree).
   let wtDlg = $state<WorktreeDialog>();
   let wtOpen = $state(false);
-  let wtFor: { p: Project; h: ProjectHost } | null = null;
-  async function newProjectSession(p: Project, h: ProjectHost, mode: "auto" | "main" | "worktree" = "auto") {
+  let wtFor: { p: Project; h: ProjectHost; program?: "terminal" | "claude" } | null = null;
+  /** Start Claude Code in the session just opened: its first pane's shell gets `claude` (where
+   * the project is: This PC, WSL or the ssh server). */
+  async function startClaudeHere(server: string, sid: string) {
+    for (let t = 0; t < 15000; t += 200) {
+      const b = current?.server === server && current.session_id === sid ? activeWindow?.focused_block_id : null;
+      if (b) {
+        await new Promise((r) => setTimeout(r, 400));
+        await typeInto(server, sid, b, "claude", true).catch((e) => notify(`Couldn't start Claude: ${e}`, "error"));
+        return;
+      }
+      await new Promise((r) => setTimeout(r, 200));
+    }
+  }
+  /** project id → what is being made for it, shown in the sidebar at once. */
+  let pendingNew = $state<Record<string, string>>({});
+  /** How long the last + took, by step (ms), for self-tests and the log. */
+  let newTimings: Record<string, number> = {};
+  async function newProjectSession(p: Project, h: ProjectHost, mode: "auto" | "main" | "worktree" | "quick" = "auto", program: "terminal" | "claude" = "terminal") {
+    if (mode === "quick") return quickWorktree(p, h, program);
     const want = mode === "worktree" || (mode === "auto" && settings["projects.worktree"]);
-    if (!want) return openProject(h.server, h.path, p, true);
+    const plain = async () => {
+      const t0 = performance.now();
+      await openProject(h.server, h.path, p, true);
+      newTimings = { open: Math.round(performance.now() - t0) };
+      if (program === "claude" && current) await startClaudeHere(current.server, current.session_id);
+    };
+    if (!want) return plain();
     const info = await invoke<WtInfo>("rex_worktree_info", { server: h.server, path: h.path }).catch(() => ({ repo: false }) as WtInfo);
     if (!info.repo) {
       if (mode === "worktree") notify(`${p.name} isn't a git repository: a new session in its folder`, "info");
-      return openProject(h.server, h.path, p, true);
+      return plain();
     }
-    wtFor = { p, h };
+    wtFor = { p, h, program };
     await wtDlg?.show(h.server, h.path, p.name, info);
+  }
+  /** + > New worktree: no questions; the row shows at once, git runs in the background. */
+  async function quickWorktree(p: Project, h: ProjectHost, program: "terminal" | "claude") {
+    if (pendingNew[p.id]) return;
+    const t0 = performance.now();
+    newTimings = {};
+    pendingNew[p.id] = "Making a worktree…";
+    try {
+      const w = await invoke<WtMade & { repo: boolean }>("rex_worktree_quick", { server: h.server, path: h.path }).catch((e) => {
+        notify(`New worktree: ${e}`, "error", { key: "wt-quick" });
+        return null;
+      });
+      newTimings.git = Math.round(performance.now() - t0);
+      if (!w) return;
+      pendingNew[p.id] = w.repo ? `Opening ${w.name}…` : "Opening…";
+      const t1 = performance.now();
+      if (!w.repo) {
+        notify(`${p.name} isn't a git repository: a new session in its folder`, "info");
+        await openProject(h.server, h.path, p, true);
+      } else {
+        await openProject(h.server, h.path, p, true, { dir: w.path, label: `${baseName(h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } });
+        notify(w.note ?? `Session in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success", { key: "wt-quick" });
+      }
+      newTimings.open = Math.round(performance.now() - t1);
+      newTimings.total = Math.round(performance.now() - t0);
+      console.info("new worktree session", newTimings);
+      if (program === "claude" && current) void startClaudeHere(current.server, current.session_id);
+    } finally {
+      delete pendingNew[p.id];
+    }
   }
   async function worktreeMade(w: WtMade) {
     const f = wtFor;
     if (!f) return;
     await openProject(f.h.server, f.h.path, f.p, true, { dir: w.path, label: `${baseName(f.h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } });
+    if (f.program === "claude" && current) void startClaudeHere(current.server, current.session_id);
     notify(w.note ?? `Session in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success");
   }
   /** After a worktree session ends: offer to remove the worktree only when nothing would be lost. */
@@ -1041,7 +1265,7 @@
       await refreshSessions(p.server);
       const srvInfo = servers.find((x) => x.id === p.server);
       // Tabs lost in a restart of the server: offer them back. (Self-tests check it themselves.)
-      if (!inAutotest) restore.check(p.server).catch(() => {});
+      if (!inAutotest && !bootOnly) restore.check(p.server).catch(() => {});
       if (!inAutotest) rexUpdates.check(servers.filter((x) => x.id === p.server), { onshow: (id) => openPanel(id) }).catch(() => {});
       if (srvInfo) agent.revive(srvInfo, (sessions[p.server] ?? []).map((s) => s.session_id), clientIds[p.server]);
       if (p.resumed === false) progs.loadServer(p.server, (sessions[p.server] ?? []).map((s) => s.session_id));
@@ -1074,7 +1298,7 @@
   // REX4W_AUTOTEST=<name>: scripted checks, see docs/TESTING.md.
   async function autotest() {
     const name = await invoke<string | null>("rex_autotest");
-    if (!name) return;
+    if (!name || name === "x-boot") return;
     (window as any).__rexAutotest = name;
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
     const screenOf = (b: string) => {
@@ -1127,7 +1351,7 @@
       return;
     }
     if (name === "wt-all") {
-      await autotestWT(name, report, { openProject: (s, p) => openProject(s, p), endSession: (x, ask) => endSession(x, ask), refreshSessions, current: () => current, sessions: () => sessions }).catch((e) => (report.error = `${e}`));
+      await autotestWT(name, report, { openProject: (s, p) => openProject(s, p), endSession: (x, ask) => endSession(x, ask), refreshSessions, current: () => current, sessions: () => sessions, timings: () => newTimings }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
     }
@@ -1396,6 +1620,10 @@
     const pruneTimer = setInterval(() => {
       if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.prune(s.id).catch(() => {});
     }, 10_000);
+    // Agents that say they work while their screen stands still.
+    const stuckTimer = setInterval(() => {
+      if (!inAutotest) stuck.tick().catch(() => {});
+    }, 60_000);
     // Rex server updates: the newest release is read at most once a day.
     const updTimer = setInterval(() => {
       if (!inAutotest) rexUpdates.check(servers, { onshow: (id) => openPanel(id) }).catch(() => {});
@@ -1408,9 +1636,7 @@
       listen<{ server: string; event: any }>("rex-event", (e) => onEvent(e.payload.server, e.payload.event)),
       listen<any>("rex-server-status", (e) => onServerStatus(e.payload)),
       listen<{ server: string; session_id: string; block_id: string | null }>("rex-tray-open", async (e) => {
-        const it = e.payload;
-        await jumpTo(it.server, { session_id: it.session_id });
-        if (it.block_id) rex.call(it.server, "session.focus_block", { session_id: it.session_id, block_id: it.block_id }).catch(() => {});
+        await showPane(e.payload.server, e.payload.session_id, e.payload.block_id);
       }),
       listen("rex-servers-changed", async () => {
         await refreshServers();
@@ -1432,7 +1658,7 @@
         ["keys.jump", () => (jumpOpen = !jumpOpen)],
         ["keys.nextTab", () => tabBy({ step: 1 })],
         ["keys.prevTab", () => tabBy({ step: -1 })],
-        ["keys.newTab", () => newTab()],
+        ["keys.newTab", () => openNewTabMenu()],
         ["keys.closeTab", () => activeWindow && closeTab(activeWindow)],
         ["keys.duplicateTab", () => activeWindow && duplicateTab(activeWindow)],
         ["keys.renameTab", () => activeWindow && (renaming = activeWindow.window_id)],
@@ -1459,7 +1685,24 @@
     // Back to the window (Alt+Tab, the taskbar): typing goes where it went before.
     const offFocus = watchWindowFocus();
     (async () => {
-      inAutotest = !!(await invoke("rex_autotest"));
+      const atName = await invoke<string | null>("rex_autotest");
+      // x-boot: a start as the user's (saved state, restore), only reported on.
+      inAutotest = !!atName && atName !== "x-boot";
+      bootOnly = atName === "x-boot";
+      if (atName === "x-boot")
+        void (async () => {
+          await new Promise((r) => setTimeout(r, 30000));
+          const rows = document.querySelectorAll("[data-session-row]").length;
+          const side = document.querySelectorAll(".sl").length;
+          // What each session's icon is, opened or not; then which panes a message to Claude Code reaches.
+          const all = servers.flatMap((s) => (sessions[s.id] ?? []).map((x) => ({ server: s.id, label: s.label, session_id: x.session_id, name: x.label })));
+          const kinds = Object.fromEntries(all.map((x) => [x.name, sessionKind(x.server, x.session_id).brand ?? "terminal"]));
+          const { announce } = await import("$lib/announce.svelte");
+          const found = await announce.gather(all.map((x) => ({ server: x.server, label: x.label, sessions: [{ session_id: x.session_id, label: x.name }] })), true);
+          const claudes = found.map((t) => `${t.sessionLabel}:${t.state}`).sort();
+          const dirs = Object.fromEntries(found.map((t) => [t.sessionLabel, !!prs.dirOf(t.server, t.session, t.block)]));
+          await invoke("rex_autotest_report", { report: { name: "x-boot", rows, side, kinds, claudes, dirs, servers: servers.map((s) => `${s.id}:${s.status}`), sessions: Object.fromEntries(Object.entries(sessions).map(([k, v]) => [k, (v ?? []).length])), current: current?.session_id ?? null, errors: bootErrors.slice(0, 20) } });
+        })();
       // The right panel stays as it was left (open on files at first); self-tests start without it.
       if (!inAutotest) {
         await settingsReady();
@@ -1476,12 +1719,13 @@
       await refreshServers();
       await connectNew();
       await restoreLast();
-      if (!inAutotest) for (const s of servers) if (s.status === "connected") restore.check(s.id).catch(() => {});
+      if (!inAutotest && !bootOnly) for (const s of servers) if (s.status === "connected") restore.check(s.id).catch(() => {});
       await autotest();
     })();
     return () => {
       clearInterval(agentTimer);
       clearInterval(updTimer);
+      clearInterval(stuckTimer);
       clearInterval(pruneTimer);
       clearInterval(snapTimer);
       window.removeEventListener("rex-new-tab", onNewTab);
@@ -1527,7 +1771,7 @@
         ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
         oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
         title="{s.session_id} · double-click to rename · right-click for more"
-        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span>{#if wt}<span class="wtb" data-session-branch={wt.branch} title="Worktree .claude/worktrees/{wt.name}, branch {wt.branch}"><Icon name="branch" size={10} />{wt.branch}</span>{/if}<ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
+        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span>{#if wt}<span class="wtb" data-session-branch={wt.branch} title="Worktree .claude/worktrees/{wt.name}, branch {wt.branch}"><Icon name="branch" size={10} />{wt.branch}</span>{/if}{#if stuck.anyIn(srv.id, s.session_id)}<span class="stuck" data-stuck title="An agent here says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
       >
       <Menu
         items={[
@@ -1572,14 +1816,12 @@
         onanotherhost={(p) => showOpenProject(p)}
         onreveal={revealHost}
         currentView={view}
-        onnewsession={(p, h, mode) => newProjectSession(p, h, mode)}
+        onnewsession={(p, h, mode, program) => newProjectSession(p, h, mode, program)}
+        pending={pendingNew}
         onnewtab={async (srv, s) => {
           if (current?.server !== srv || current.session_id !== s.session_id) await openSession(srv, s);
           for (let i = 0; i < 40 && view?.session_id !== s.session_id; i++) await new Promise((ok) => setTimeout(ok, 50));
-          const w = activeWindow;
-          const b = w?.focused_block_id;
-          if (w && b && current && isWslPane(current.server, current.session_id, b)) return newTab(likeFocused());
-          return w ? duplicateTab(w) : newTab();
+          return openNewTabMenu();
         }}
         onclosetab={async (srv, s, wid) => {
           if (current?.server === srv && current.session_id === s.session_id) {
@@ -1641,7 +1883,7 @@
       </form>
     {/if}
     {#each claude.live as acc (acc.account?.uuid ?? acc.hosts.map((h) => h.server).join(","))}
-      <AccountMeter {acc} label={(id) => servers.find((x) => x.id === id)?.label ?? (id === "shell:test" ? "devbox" : id)} ondashboard={() => (dashOpen = true)} />
+      <AccountMeter {acc} label={(id) => (id === "shell:test" ? "devbox" : serverLabel(id))} ondashboard={() => (dashOpen = true)} />
     {/each}
     <div class="bottom">
       {#if !adding}<Button variant="subtle" icon="add" onclick={() => (adding = true)}>Add server</Button>{/if}
@@ -1761,7 +2003,16 @@
           {/each}
         {/if}
         <div class="menu-wrap">
-          <IconButton icon="add" label="New tab" onclick={() => newTab()} />
+          <IconButton icon="add" label="New tab" onclick={() => openNewTabMenu()} />
+          {#if tabPending}<span class="tabpend" data-tab-pending><span class="spin"></span>{tabPending}</span>{/if}
+          <Menu
+            items={tabKinds.map((k) => ({ label: k.label, icon: k.icon, checked: settings["tabs.newKind"] === k.kind, run: () => void pickNewTab(k.kind) }))}
+            open={newTabOpen}
+            onclose={() => (newTabOpen = false)}
+            initial={Math.max(0, tabKinds.findIndex((k) => k.kind === settings["tabs.newKind"]))}
+            align="left"
+            label="New tab"
+          />
           {#if current.server === "local" && distros.length}
             <IconButton icon="chevron-down" size="sm" label="New tab with…" active={tabMenu} onclick={() => (tabMenu = !tabMenu)} />
             <Menu
@@ -1780,7 +2031,7 @@
       <span class="grow" data-tauri-drag-region></span>
       {#if current && view}
         <div class="tools">
-          <NavTools bind:this={navTools} {nav} server={current.server} session={current.session_id} tabBlocks={tabTerminals()} focused={activeWindow?.focused_block_id ?? null} />
+          <NavTools {nav} />
           <ClientsButton bind:this={clientsBtn} server={current.server} session={current.session_id} me={clientIds[current.server] ?? ""} {owners} />
           <IconButton icon="split-right" label="Split right" onclick={() => split("horizontal")} />
           <IconButton icon="split-down" label="Split down" onclick={() => split("vertical")} />
@@ -1839,9 +2090,6 @@
                 ondragstart={(e) => startDrag(e, { kind: "block", id: fb, label: blockLabel(fb) }, onDrop)}
               >
                 {#snippet badge()}<PaneUsage server={current!.server} session={current!.session_id} block={fb} />{/snippet}
-                {#snippet tools()}
-                  {#if terminalBlocks.has(fb)}<BroadcastToggle part="button" server={current!.server} session={current!.session_id} block={fb} />{/if}
-                {/snippet}
               </PaneHeader>
             {/key}
           {/if}
@@ -1862,7 +2110,6 @@
                   data-drop="block"
                   data-id={p.block_id}
                 >
-                  {#if terminalBlocks.has(p.block_id)}<BroadcastToggle part="frame" server={current.server} session={current.session_id} block={p.block_id} />{/if}
                   <div class="pane-body">
                   {#if terminalBlocks.has(p.block_id)}
                     <TerminalPane
@@ -2030,6 +2277,7 @@
 </Dialog>
 <ClientRequests bind:this={clientRequests} servers={() => servers} />
 <MultiRun bind:this={multiRun} {servers} />
+<BroadcastMessage bind:this={bmsg} places={bmPlaces} here={() => (current ? { server: current.server, session: current.session_id } : null)} />
 {#if resumeFor}
   <ResumePanel bind:this={resumePanel} server={resumeFor} onclose={() => (resumeFor = null)} />
 {/if}
@@ -2561,5 +2809,33 @@
     border-top: 1px solid var(--stroke-card);
     border-left: 1px solid var(--stroke-card);
     border-top-left-radius: var(--r-lg);
+  }
+  .stuck {
+    color: var(--warning, #c27c0e);
+    font-size: 11px;
+    font-weight: var(--fw-semibold);
+    flex: none;
+  }
+  .tabpend {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 12px;
+    color: var(--text-2, inherit);
+    margin-left: 4px;
+    white-space: nowrap;
+  }
+  .tabpend .spin {
+    width: 10px;
+    height: 10px;
+    border-radius: 50%;
+    border: 1.5px solid currentColor;
+    border-right-color: transparent;
+    animation: tabspin 0.8s steps(10) infinite;
+  }
+  @keyframes tabspin {
+    to {
+      transform: rotate(360deg);
+    }
   }
 </style>

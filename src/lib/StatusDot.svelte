@@ -38,12 +38,12 @@
     margin: 0;
     border: 1.5px solid color-mix(in srgb, var(--accent) 25%, transparent);
     border-top-color: var(--accent);
-    animation: rex-spin 0.8s linear infinite;
+    animation: rex-spin 0.8s steps(10) infinite;
   }
   .waiting {
     background: var(--dot-warn);
     box-shadow: 0 0 0 2px color-mix(in srgb, var(--dot-warn) 22%, transparent);
-    animation: rex-pulse 1.6s var(--ease-std) infinite;
+    animation: rex-pulse 1.6s steps(6) infinite;
   }
   .finished {
     width: 6px;

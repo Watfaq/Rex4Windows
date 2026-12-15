@@ -16,6 +16,8 @@ export type ToastOptions = {
   /** ms; 0 keeps it until dismissed. Default: 5s, errors 0. */
   timeout?: number;
   action?: { label: string; run: () => void };
+  /** A click anywhere on it does the action too (one that only goes somewhere). */
+  go?: boolean;
   /** Replaces an earlier toast with the same key instead of stacking. */
   key?: string;
 };

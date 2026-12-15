@@ -93,7 +93,10 @@ fn command(runner: &Runner, dir: &str, args: &[&str]) -> Command {
         }
         Runner::Wsl(d) => {
             let mut c = Command::new("wsl.exe");
-            c.args(["-d", d, "--cd", "/", "-e", "env", "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "git", "-C", dir]).args(args);
+            // The app's SSH agent in the distro (agent.rs), for a fetch over ssh: wsl.exe's own
+            // environment has none. The folder is $0 and git's arguments "$@", so nothing is quoted.
+            const SH: &str = r#"s="$HOME/.rex4w/ssh-agent.sock"; [ -z "$SSH_AUTH_SOCK" ] && [ -S "$s" ] && export SSH_AUTH_SOCK="$s"; GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C exec git -C "$0" "$@""#;
+            c.args(["-d", d, "--cd", "/", "-e", "sh", "-c", SH, dir]).args(args);
             c
         }
         Runner::Ssh(dest) => {
@@ -147,7 +150,7 @@ fn gh_command(runner: &Runner, dir: &str, args: &[&str]) -> Command {
     }
 }
 
-async fn run_cmd(c: Command, what: &str) -> CmdResult<(Vec<u8>, bool, String, i32)> {
+pub(crate) async fn run_cmd(c: Command, what: &str) -> CmdResult<(Vec<u8>, bool, String, i32)> {
     run_cmd_input(c, what, None).await
 }
 
@@ -674,7 +677,7 @@ done"#,
 }
 
 /// `owner/repo` (with the host when it isn't github.com) of a PR link, for `gh -R`.
-fn repo_of(url: &str) -> Option<String> {
+pub(crate) fn repo_of(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
     let parts: Vec<&str> = rest.split('/').collect();
     if parts.len() < 5 || parts[3] != "pull" || parts[1].is_empty() || parts[2].is_empty() {
@@ -709,7 +712,7 @@ pub async fn rex_pr_detail(state: State<'_, AppState>, server: String, path: Str
     if repo_of(&url).is_none() {
         return Ok(json!({"error": "not a pull request link"}));
     }
-    const FIELDS: &str = "number,title,body,author,url,state,isDraft,reviewDecision,headRefName,baseRefName,statusCheckRollup,files,comments,reviews,additions,deletions,changedFiles,mergeable,mergeStateStatus,createdAt,updatedAt";
+    const FIELDS: &str = "number,title,body,author,url,state,isDraft,reviewDecision,headRefName,headRefOid,baseRefName,statusCheckRollup,files,comments,reviews,additions,deletions,changedFiles,mergeable,mergeStateStatus,createdAt,updatedAt";
     match gh_at(&state, &server, &path, &["pr", "view", &url, "--json", FIELDS]).await {
         Err(e) => Ok(json!({"error": e})),
         Ok((_, _, err, code)) if code != 0 => Ok(json!({"error": err.lines().next().unwrap_or("gh failed")})),

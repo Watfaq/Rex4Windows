@@ -41,6 +41,10 @@ export function countdown(ms: number): string {
 }
 
 /** "3:00 PM" today, "Thu 5:00 PM" this week, "Dec 9, 5:00 PM" later. */
+export function ago(ms: number): string {
+  return ms < 60e3 ? "just now" : `${countdown(ms)} ago`;
+}
+
 export function clock(t: number, now = Date.now()): string {
   const d = new Date(t);
   const time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });

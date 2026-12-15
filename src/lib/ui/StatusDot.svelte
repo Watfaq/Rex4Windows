@@ -33,6 +33,6 @@
     background: var(--dot-err);
   }
   .pulse {
-    animation: rex-pulse 1.2s var(--ease-std) infinite;
+    animation: rex-pulse 1.2s steps(6) infinite;
   }
 </style>

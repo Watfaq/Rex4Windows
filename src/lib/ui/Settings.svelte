@@ -19,6 +19,7 @@
   import { terminalTheme } from "../terminalTheme";
   import { keyOf } from "../shortcuts";
   import Dialog from "./Dialog.svelte";
+  import OfficialSetup from "../usage/OfficialSetup.svelte";
   import Button from "./Button.svelte";
   import Icon from "./Icon.svelte";
   import Toggle from "./Toggle.svelte";
@@ -76,6 +77,14 @@
     if (!v || v === "Cascadia Mono") return setSetting("terminal.fontFamily", DEFAULT_TERMINAL_FONT);
     setSetting("terminal.fontFamily", v.includes(",") || v.includes('"') ? v : `"${v}"`);
   }
+
+  $effect(() => {
+    if (!ui.settingsOpen || !ui.section) return;
+    const s = ui.section;
+    ui.section = "";
+    // After the machines are listed, which makes it longer.
+    for (const ms of [0, 400]) setTimeout(() => document.querySelector(`[data-section="${s}"]`)?.scrollIntoView({ block: "start" }), ms);
+  });
 
   const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
   const preview = $derived(terminalTheme(theme.resolved));
@@ -287,6 +296,18 @@
       />
     {/snippet}
     {@render row("warning", "A program failed or a server dropped", "", failCtl)}
+    {#snippet doneCtl()}
+      <Toggle label="Agent finished" checked={settings["notifications.done"]} onchange={(v) => setSetting("notifications.done", v)} />
+    {/snippet}
+    {@render row("check", "An agent finished", "Claude Code and other agents that report their status: when one goes from working to done", doneCtl)}
+    {#snippet stuckCtl()}
+      <input class="text num" type="number" min="0" max="240" step="1" value={settings["agents.stuckMinutes"]} aria-label="Minutes" onchange={(e) => setSetting("agents.stuckMinutes", Math.min(240, Math.max(0, Math.round(+e.currentTarget.value || 0))))} />
+    {/snippet}
+    {#snippet afCtl()}
+      <Toggle label="AutoFix my PRs" checked={settings["autofix.auto"]} onchange={(v) => setSetting("autofix.auto", v)} />
+    {/snippet}
+    {@render row("check", "AutoFix my PRs by itself", "Your own open PRs get AutoFix on when the Claude Code conversation that created them is open in the session: what is found goes only to that conversation, and not while you are using its pane. Others' PRs never. Each PR can still be turned off", afCtl)}
+    {@render row("warning", "An agent may be stuck after (minutes)", "It says it is working but its screen hasn't changed (timers and spinners aside) for this long: marked in the sidebar and told once. 0 turns it off", stuckCtl)}
   </div>
 
   <h3>Projects</h3>
@@ -380,6 +401,8 @@
     {@render row("keyboard", "Show shortcuts while a modifier is held", "Hold Ctrl, Alt or Ctrl+Shift for a moment (milliseconds) to see the keys that go with them", hintsCtl)}
   </div>
 
+  <h3 data-section="usage">Claude usage</h3>
+  {#if ui.settingsOpen}<OfficialSetup />{/if}
   <h3>Startup</h3>
   <div class="group">
     {#snippet restoreCtl()}

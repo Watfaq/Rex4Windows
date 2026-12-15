@@ -49,12 +49,16 @@ impl Shell {
         self.stdin.flush().await?;
         let deadline = tokio::time::Instant::now() + timeout;
         let mut chunk = vec![0u8; 64 * 1024];
+        // Only what came since is searched: from the start each time, a first read of many
+        // megabytes kept a core busy for a minute per host.
+        let mut from = 0;
         loop {
-            if let Some(pos) = find(&self.buf, marker.as_bytes()) {
+            if let Some(pos) = find(&self.buf[from..], marker.as_bytes()).map(|p| from + p) {
                 let out = self.buf[..pos].to_vec();
                 self.buf.drain(..pos + marker.len());
                 return Ok(out);
             }
+            from = self.buf.len().saturating_sub(marker.len());
             let n = tokio::time::timeout_at(deadline, self.out.read(&mut chunk)).await.map_err(|_| anyhow!("timed out"))??;
             if n == 0 {
                 bail!("the shell ended");
@@ -68,7 +72,7 @@ impl Shell {
 }
 
 fn find(h: &[u8], n: &[u8]) -> Option<usize> {
-    h.windows(n.len()).position(|w| w == n)
+    memchr::memmem::find(h, n)
 }
 
 /// `'...'` for sh.
@@ -257,6 +261,7 @@ for R in $RS; do
     [ -f "$F" ] || continue
     grep -oE '"(accountUuid|emailAddress)" *: *"[^"]*"' "$F" 2>/dev/null | head -n 2 | sed 's/^/@acct /'; ACCT=1; break
   done; fi
+  [ -f "$R/rex4w-usage.json" ] && echo "@official $(head -c 2000 "$R/rex4w-usage.json" | tr -d '\r\n')"
   [ -d "$R/projects" ] || continue
   echo "@root $R"
   find "$R/projects" -name '*.jsonl' -type f -mtime -{days} -exec sh -c 'stat -c "%s %Y %n" "$@" 2>/dev/null || stat -f "%z %m %N" "$@"' _ {{}} +
@@ -268,15 +273,21 @@ pub struct Listed {
     pub roots: Vec<String>,
     /// `"accountUuid": "…"` lines from `.claude.json`.
     pub account: String,
+    /// The account's official use, where the status line script keeps it.
+    pub official: Option<super::claude::Official>,
     pub files: Vec<(u64, i64, String)>,
 }
 
 pub fn parse_list(text: &str) -> Listed {
-    let mut l = Listed { roots: vec![], account: String::new(), files: vec![] };
+    let mut l = Listed { roots: vec![], account: String::new(), official: None, files: vec![] };
     for line in text.lines() {
         if let Some(a) = line.strip_prefix("@acct ") {
             l.account.push_str(a);
             l.account.push('\n');
+            continue;
+        }
+        if let Some(o) = line.strip_prefix("@official ") {
+            l.official = l.official.or_else(|| super::claude::parse_official(o));
             continue;
         }
         if let Some(r) = line.strip_prefix("@root ") {
@@ -322,6 +333,14 @@ pub fn split_reads(out: &[u8], tag: &str, n: usize) -> Vec<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn official_use() {
+        let l = parse_list("@official {\"host\":\"a\",\"five_hour\":{\"used_percentage\":43.5,\"resets_at\":1797064949,\"at\":1797055949}}\n@root /r\n");
+        let o = l.official.unwrap();
+        assert_eq!((o.five_hour.unwrap().used_percentage, o.seven_day.is_none()), (43.5, true));
+        assert!(parse_list("@official {\"host\":\"a\"}").official.is_none() && parse_list("@official {\"fi").official.is_none());
+    }
     #[test]
     fn linux_parse() {
         let mut prev = RemotePrev::default();
@@ -334,6 +353,20 @@ mod tests {
         let b = "@os Linux\ncpu  150 0 150 900 0 0 0 0\nMemTotal: 1000 kB\nMemAvailable: 400 kB\n@ncpu 2\n@ps\n2 1 30 10\n3 2 5 1\n";
         let r = parse_resources(b, &[2], &mut prev, "ssh");
         assert!((r.cpu.unwrap() - 50.0).abs() < 1e-9);
+    }
+    /// Much output at once (the first read of a host's transcripts) isn't searched over and over.
+    #[tokio::test]
+    async fn big_output() {
+        let Ok(sh) = std::env::var("REX4W_TEST_SH").or_else(|_| Ok::<_, ()>("C:/Program Files/Git/bin/sh.exe".into())) else { return };
+        if !std::path::Path::new(&sh).exists() {
+            return;
+        }
+        let mut s = Shell::spawn(Command::new(sh)).unwrap();
+        let t = Instant::now();
+        let out = s.run("head -c 50000000 /dev/zero | tr '\\0' 'x'", Duration::from_secs(100)).await.unwrap();
+        assert_eq!(out.len(), 50_000_000);
+        println!("50 MB in {:?}", t.elapsed());
+        assert_eq!(s.run("echo after", Duration::from_secs(10)).await.unwrap(), b"after\n");
     }
     #[test]
     fn reads() {

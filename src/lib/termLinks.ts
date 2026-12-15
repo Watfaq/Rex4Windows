@@ -52,15 +52,22 @@ export function findUrls(text: string): { start: number; end: number; url: strin
 
 type Cell = { x: number; y: number; w: number };
 
-/** A logical line (wrapped rows joined) as text, with each character's cell. */
+/** How many rows up and down from the pointer a wrapped line is followed (addresses aren't longer). */
+const NEAR = 40;
+
+/** The logical line at `y0` (wrapped rows joined) as text, with each character's cell; only the
+ * rows near it. A full buffer counts its rows round and round (getLine past the end starts over),
+ * so a line that fills all of it (a program drawing the whole screen without line breaks) would
+ * never end: this ran on every mouse move, and took the window down. */
 function logicalLine(term: Terminal, y0: number): { text: string; cells: Cell[] } {
   const buf = term.buffer.active;
   let top = y0;
-  while (top > 0 && buf.getLine(top)?.isWrapped) top--;
+  while (top > 0 && y0 - top < NEAR && buf.getLine(top)?.isWrapped) top--;
   let text = "";
   const cells: Cell[] = [];
   const cell = buf.getNullCell();
-  for (let y = top; ; y++) {
+  const end = Math.min(buf.length, y0 + NEAR + 1);
+  for (let y = top; y < end; y++) {
     const line: IBufferLine | undefined = buf.getLine(y);
     if (!line || (y > top && !line.isWrapped)) break;
     for (let x = 0; x < line.length; x++) {

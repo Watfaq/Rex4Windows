@@ -13,6 +13,7 @@
 pub mod claude;
 pub mod pricing;
 pub mod remote;
+pub mod statusline;
 pub mod sysres;
 
 use crate::AppState;
@@ -101,21 +102,25 @@ fn host(state: &AppState, server: &str) -> CmdResult<Host> {
             "shell",
         ));
     }
+    let wsl = |distro: String| {
+        Ok(Host::Shell(
+            Box::new(move || {
+                let mut c = Command::new("wsl.exe");
+                c.args(["-d", &distro, "--", "sh"]);
+                c
+            }),
+            "wsl",
+        ))
+    };
+    // A distro of This PC that is no server of its own: its Claude Code counts all the same.
+    if let (Some(d), Err(_)) = (server.strip_prefix("wsl:"), state.server(server)) {
+        return if autotest() { Err("not used in self-tests".into()) } else { wsl(d.to_string()) };
+    }
     let s = state.server(server)?;
     match s.kind.as_str() {
         "local" => Ok(Host::Local),
         _ if autotest() => Err("not used in self-tests".into()),
-        "wsl" => {
-            let distro = server.strip_prefix("wsl:").unwrap_or(server).to_string();
-            Ok(Host::Shell(
-                Box::new(move || {
-                    let mut c = Command::new("wsl.exe");
-                    c.args(["-d", &distro, "--", "sh"]);
-                    c
-                }),
-                "wsl",
-            ))
-        }
+        "wsl" => wsl(server.strip_prefix("wsl:").unwrap_or(server).to_string()),
         _ => match discovery::parse_address(&s.address) {
             Ok(Address::Ssh(dest)) => Ok(Host::Shell(
                 Box::new(move || {
@@ -222,10 +227,14 @@ fn scan_local(store: &mut claude::Store, horizon: i64) -> CmdResult<()> {
             .find_map(|p| std::fs::read_to_string(p).ok())
             .and_then(|t| claude::parse_account(&t));
     }
+    store.official = roots.iter().find_map(|r| std::fs::read_to_string(r.join("rex4w-usage.json")).ok()).and_then(|t| claude::parse_official(&t));
     let mut files = Vec::new();
     for r in &roots {
         walk(&r.join("projects"), &mut files, 0);
     }
+    // The newest first: a first read takes several scans, and now is what matters most.
+    files.sort_by_key(|f| std::cmp::Reverse(f.2));
+    store.behind = 0;
     let mut budget = SCAN_MAX;
     for (p, size, mtime) in files {
         let key = p.display().to_string();
@@ -238,10 +247,11 @@ fn scan_local(store: &mut claude::Store, horizon: i64) -> CmdResult<()> {
             store.reset_file(&key);
             continue;
         }
-        if size == offset || budget == 0 {
+        let n = (size - offset).min(FILE_MAX).min(budget);
+        store.behind += size - offset - n;
+        if n == 0 {
             continue;
         }
-        let n = (size - offset).min(FILE_MAX).min(budget);
         let Ok(mut f) = std::fs::File::open(&p) else { continue };
         if f.seek(SeekFrom::Start(offset)).is_err() {
             continue;
@@ -260,9 +270,13 @@ async fn scan_remote(server: &str, spawn: &(dyn Fn() -> Command + Send + Sync), 
     let listed = remote::parse_list(&String::from_utf8_lossy(&out));
     store.root = listed.roots.join(", ");
     store.account = claude::parse_account_lines(&listed.account);
+    store.official = listed.official;
     let mut reads = Vec::new();
     let mut budget = SCAN_MAX;
-    for (size, mtime, path) in listed.files {
+    let mut files = listed.files;
+    files.sort_by_key(|f| std::cmp::Reverse(f.1));
+    store.behind = 0;
+    for (size, mtime, path) in files {
         let st = store.files.get(&path);
         let offset = st.map(|s| s.offset).unwrap_or(0);
         if st.is_none() && mtime < horizon {
@@ -272,10 +286,11 @@ async fn scan_remote(server: &str, spawn: &(dyn Fn() -> Command + Send + Sync), 
             store.reset_file(&path);
             continue;
         }
-        if size == offset || budget == 0 {
+        let n = (size - offset).min(FILE_MAX).min(budget);
+        store.behind += size - offset - n;
+        if n == 0 {
             continue;
         }
-        let n = (size - offset).min(FILE_MAX).min(budget);
         budget -= n;
         reads.push((path, offset, n));
     }
@@ -335,6 +350,15 @@ pub async fn usage_claude_account(servers: Vec<String>, now_ms: Option<i64>, day
     Ok(claude::account_summary(&refs, now, day_start_ms))
 }
 
+/// The WSL distros running now (one is never started for this), as `usage_claude` takes them.
+#[tauri::command]
+pub async fn usage_wsl() -> Vec<String> {
+    if autotest() {
+        return vec![];
+    }
+    discovery::wsl_list(&["-l", "--running", "-q"]).await.into_iter().filter(|d| !crate::projects::is_docker(d)).map(|d| format!("wsl:{d}")).collect()
+}
+
 /// Forget what was read (tests: read everything again).
 #[tauri::command]
 pub fn usage_forget(server: String) {
@@ -349,4 +373,33 @@ pub fn usage_prices() -> Vec<serde_json::Value> {
         .iter()
         .map(|p| serde_json::json!({"id": p.id, "input": p.input, "output": p.output, "cache_read": p.read.unwrap_or(p.input * 0.1)}))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Against a real distro, read only: REX4W_USAGE_WSL=Debian.
+    #[tokio::test]
+    #[ignore]
+    async fn wsl_real() {
+        let d = std::env::var("REX4W_USAGE_WSL").unwrap();
+        let id = format!("wsl:{d}");
+        let spawn = move || {
+            let mut c = Command::new("wsl.exe");
+            c.args(["-d", &d, "--", "sh"]);
+            c
+        };
+        let (mut st, t) = (claude::Store::default(), std::time::Instant::now());
+        for i in 0..40 {
+            let now = now_ms();
+            scan_remote(&id, &spawn, &mut st, now - claude::HORIZON).await.unwrap();
+            let s = st.summary(now, now - 86_400_000);
+            println!("{i} {:?} behind {} MB, 24h {:?}", t.elapsed(), st.behind >> 20, s.today);
+            if st.behind == 0 {
+                break;
+            }
+        }
+        assert_eq!(st.behind, 0);
+    }
 }

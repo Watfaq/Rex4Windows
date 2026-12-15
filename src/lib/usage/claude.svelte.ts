@@ -34,12 +34,29 @@ export type Summary = {
   files: number;
   records: number;
   bytes_read: number;
+  /** Bytes of transcripts not read yet (a first read takes several scans). */
+  behind: number;
+  official?: { host: string; five_hour?: OfficialWindow | null; seven_day?: OfficialWindow | null } | null;
   lines: number;
   scans: number;
   error: string | null;
   root: string;
 };
-export type HostUsage = { sum?: Summary; error?: string };
+/** The account's use as Claude Code was told it (Unix seconds), kept by scripts/claude-statusline. */
+export type OfficialWindow = { used_percentage: number; resets_at: number; at: number };
+/** One window, the newest over the account's machines. `over`: it ended since, how full the new one is isn't known. */
+export type OfficialUse = { kind: "5h" | "weekly"; pct: number; end: number; at: number; server: string; over: boolean };
+
+/** Two readings of one window: the later window, and in the same one the fuller (it only fills up). */
+export function newerUse(a: OfficialWindow, b: OfficialWindow): boolean {
+  if (Math.abs(a.resets_at - b.resets_at) > 120) return a.resets_at > b.resets_at;
+  return a.used_percentage !== b.used_percentage ? a.used_percentage > b.used_percentage : a.at > b.at;
+}
+
+/** `at`: when it was last read without an error. */
+export type HostUsage = { sum?: Summary; error?: string; at?: number };
+/** A place's name: the WSL distros of This PC are read too, servers or not (`wsl:Debian`). */
+export const placeName = (id: string) => (id.startsWith("wsl:") ? `WSL: ${id.slice(4)}` : null);
 /** One host's share of an account's usage. */
 export type HostShare = { server: string; today: Totals; week: Totals; block: Totals; weekly: Totals };
 /**
@@ -100,7 +117,7 @@ class ClaudeStore {
   accounts = $state<AccountUsage[]>([]);
   ticks = $state(0);
   /** Tests pin the clock. */
-  clock: { now: number; dayStart: number } | null = null;
+  clock = $state<{ now: number; dayStart: number } | null>(null);
   private servers: () => Pick<ServerInfo, "id" | "kind" | "status">[] = () => [];
   private autotest = false;
   private handle: ReturnType<typeof poll> | null = null;
@@ -127,7 +144,8 @@ class ClaudeStore {
     const h = (this.hosts[server] ??= {});
     try {
       h.sum = await invoke<Summary>("usage_claude", { server, nowMs: this.clock?.now ?? null, dayStartMs: dayStart });
-      h.error = undefined;
+      h.error = h.sum.error ?? undefined;
+      if (!h.error) h.at = Date.now();
     } catch (e) {
       h.error = `${e}`;
     }
@@ -152,7 +170,7 @@ class ClaudeStore {
 
   /** Accounts with anything to show. */
   get live(): AccountUsage[] {
-    return this.accounts.filter((a) => a.week.messages > 0 || a.limits.length || a.block?.active);
+    return this.accounts.filter((a) => this.officialOf(a).length || a.week.messages > 0 || a.limits.length || a.block?.active);
   }
 
   /** The account a server's Claude Code is signed in to (its usage merged with other hosts on that account). */
@@ -171,16 +189,38 @@ class ClaudeStore {
     this.ticks++;
   }
 
+  /** The WSL distros running on This PC (tests put another in). */
+  wslIds = () => invoke<string[]>("usage_wsl").catch(() => [] as string[]);
+
+  /** Every place read now: connected servers, and This PC's running WSL distros. */
+  async places(): Promise<string[]> {
+    return (await this.placeList()).map((s) => s.id);
+  }
+
+  private async placeList() {
+    const list: Pick<ServerInfo, "id" | "kind" | "status">[] = this.servers().filter((s) => usageCapable(s, this.autotest));
+    // Claude Code in a WSL shell keeps its transcripts in there, whether or not a Rex server runs there too.
+    if (list.some((s) => s.kind === "local"))
+      for (const id of await this.wslIds()) if (!list.some((s) => s.id === id)) list.push({ id, kind: "wsl", status: "connected" });
+    return list;
+  }
+
   private async tickHosts() {
-    const list = this.servers().filter((s) => usageCapable(s, this.autotest));
+    const list = await this.placeList();
     await Promise.all(
-      list.map((s) => {
+      list.map(async (s) => {
         // Remote hosts every 30 s.
         if (s.kind !== "local") {
           if (Date.now() - (this.lastRemote[s.id] ?? 0) < 29000) return;
           this.lastRemote[s.id] = Date.now();
         }
-        return this.refresh(s.id);
+        // A first read comes in parts, the newest transcripts first.
+        for (let i = 0; i < 40; i++) {
+          await this.refresh(s.id);
+          const h = this.hosts[s.id];
+          if (h.error || !h.sum?.behind) return;
+          await this.refreshAccounts();
+        }
       }),
     );
   }
@@ -207,6 +247,20 @@ class ClaudeStore {
 
   pane(server: string, session: string, block: string): USession | null {
     return this.matches(server)[`${server}|${session}|${block}`] ?? null;
+  }
+
+  /** The account's official 5-hour and weekly use, from whichever of its machines knows best. */
+  officialOf(acc: AccountUsage): OfficialUse[] {
+    const out: OfficialUse[] = [];
+    for (const kind of ["5h", "weekly"] as const) {
+      let best: { w: OfficialWindow; server: string } | null = null;
+      for (const { server } of acc.hosts) {
+        const w = this.hosts[server]?.sum?.official?.[kind === "5h" ? "five_hour" : "seven_day"];
+        if (w && (!best || newerUse(w, best.w))) best = { w, server };
+      }
+      if (best) out.push({ kind, pct: best.w.used_percentage, end: best.w.resets_at * 1000, at: best.w.at * 1000, server: best.server, over: best.w.resets_at * 1000 <= this.now });
+    }
+    return out;
   }
 
   /** The 5-hour and weekly windows of the account a server is signed in to. */

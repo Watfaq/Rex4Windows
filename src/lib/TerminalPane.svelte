@@ -4,6 +4,7 @@
   import { dropbus } from "$lib/dropbus";
   import { onMount } from "svelte";
   import { invoke, Channel } from "@tauri-apps/api/core";
+  import { touch } from "./presence";
   import { Terminal } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
   import { WebglAddon } from "@xterm/addon-webgl";
@@ -15,7 +16,6 @@
   import { toRexKey, textKey } from "./keys";
   import { settings, theme, terminalFontFamily } from "./settings.svelte";
   import { terminalTheme, minimumContrast } from "./terminalTheme";
-  import { mirrorInput, broadcast, inBroadcast } from "./broadcast.svelte";
   import { secretInput } from "./inputGuard";
   import * as pool from "./webglPool";
   import Menu, { type MenuItem } from "./ui/Menu.svelte";
@@ -217,10 +217,10 @@
       t = r.text ?? "";
     }
     if (!t) return;
-    // A password prompt: several lines, or a paste while broadcasting, ask first
+    // A password prompt: several lines ask first
     // (a password and then more text would run as commands).
     const many = t.trimEnd().includes("\n");
-    if ((many || inBroadcast(server, sessionId, blockId)) && (await secretInput(server, sessionId, blockId))) {
+    if (many && (await secretInput(server, sessionId, blockId))) {
       pending = t;
       pendingSecret = true;
       return;
@@ -235,11 +235,7 @@
   }
   function confirmPaste(ok: boolean) {
     if (ok && pending) {
-      // Into a password prompt it goes to this pane only.
-      if (pendingSecret) {
-        queue.push({ paste: pending });
-        if (!sending) flush();
-      } else sendInput({ paste: pending });
+      sendInput({ paste: pending });
     }
     pending = null;
     pendingSecret = false;
@@ -277,7 +273,8 @@
   let sending = false;
   function sendInput(item: Item) {
     if (!open) return;
-    mirrorInput(server, sessionId, blockId, item);
+    // Typed or pasted here (not mouse reports): AutoFix keeps out of it for a while.
+    if (!("write" in item)) touch(blockId);
     queue.push(item);
     if (!sending) flush();
   }
@@ -464,9 +461,6 @@
 <div class="wrap" class:focused style="background:{colors.background}" bind:this={wrapEl}>
   <div class="xterm-host" bind:this={host}></div>
   {#if notice}<div class="notice">{notice}</div>{/if}
-  {#if broadcast.paused === blockId && inBroadcast(server, sessionId, blockId)}
-    <div class="notice secret" data-secret-paused>Password prompt: what you type here isn't sent to the other panes</div>
-  {/if}
   {#if ctx}
     <div class="ctx-anchor" style="left:{ctx.x}px;top:{ctx.y - 4}px">
       <Menu items={menuItems()} open={!!ctx} onclose={() => ((ctx = null), term.focus())} align="left" label="Terminal" />
@@ -477,7 +471,7 @@
     <div class="paste-warn" class:secret={pendingSecret} role="alertdialog" aria-label={pendingSecret ? "Paste into a password prompt?" : "Paste several lines?"}>
       {#if pendingSecret}
         <div class="pw-title">This terminal is asking for a password</div>
-        <div class="pw-sub">Paste {nLines > 1 ? `${nLines} lines` : "it"} here anyway? Text after the first line would run as commands.{#if inBroadcast(server, sessionId, blockId)} It goes to this pane only.{/if}</div>
+        <div class="pw-sub">Paste {nLines} lines here anyway? Text after the first line would run as commands.</div>
       {:else}
         <div class="pw-title">Paste {nLines} lines?</div>
       {/if}
@@ -536,10 +530,6 @@
   }
   .paste-warn.secret {
     border-left: 3px solid var(--warn);
-  }
-  .notice.secret {
-    top: auto;
-    bottom: 6px;
   }
   .paste-warn pre {
     max-height: 120px;

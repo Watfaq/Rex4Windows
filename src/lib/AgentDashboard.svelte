@@ -13,7 +13,7 @@
   import AgentInbox from "./AgentInbox.svelte";
   import KindIcon from "./ui/KindIcon.svelte";
   import { blockKind } from "./progKinds.svelte";
-  import { claude, type USession } from "./usage/claude.svelte";
+  import { claude, placeName, type USession } from "./usage/claude.svelte";
   import { groupUsage, type UGroup, type URow } from "./usage/group";
   import { resources } from "./usage/resources.svelte";
   import { paneIndex } from "./usage/panes.svelte";
@@ -44,7 +44,7 @@
     if (!open) return;
     const un = resources.want("*");
     claude.kick();
-    for (const id of Object.keys(claude.hosts)) paneIndex.refresh(id, 5000);
+    for (const id of Object.keys(claude.hosts)) if (!placeName(id)) paneIndex.refresh(id, 5000);
     return un;
   });
 
@@ -242,7 +242,7 @@
           {@const maxCost = Math.max(...acc.models.map((m) => m.week.cost), 1e-9)}
           {@const sums = acc.hosts.map((x) => claude.hosts[x.server]?.sum).filter((x) => !!x)}
           <div class="hostcard">
-            <div class="hc-title"><Icon name="spark" size={14} /> Claude account <span class="hc-sub">all connected devices</span></div>
+            <div class="hc-title"><Icon name="spark" size={14} /> Claude account <span class="hc-sub">Claude Code on the devices connected here</span></div>
             <ClaudeWindows {acc} label={(id) => (id === "shell:test" ? "devbox" : serverLabel(id))} />
           </div>
           <div class="hostcard">

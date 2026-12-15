@@ -1,7 +1,8 @@
 pub mod agent;
 pub mod appwin;
-pub mod broadcast;
 pub mod childjob;
+pub mod claude_at;
+mod webcrash;
 pub mod clip;
 pub mod discovery;
 pub mod git;
@@ -436,7 +437,11 @@ pub fn run() {
     // as the preferred color scheme with the user's open window.
     if let Some(name) = std::env::var_os("REX4W_AUTOTEST") {
         let tag: String = name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-        let dir = std::env::temp_dir().join("rex4w-autotest-webview").join(format!("{tag}-{}", std::process::id()));
+        // REX4W_AUTOTEST_PROFILE: a copy of a real profile, to see a start with saved state (x-boot).
+        let dir = std::env::var_os("REX4W_AUTOTEST_PROFILE")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::temp_dir().join("rex4w-autotest-webview").join(format!("{tag}-{}", std::process::id())));
         // SAFETY: before any thread is started.
         unsafe { std::env::set_var("WEBVIEW2_USER_DATA_FOLDER", &dir) };
     }
@@ -445,21 +450,28 @@ pub fn run() {
     migrate::run(&context.config().identifier);
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_dialog::init())
         .manage(AppState::default())
         .manage(tray::TrayState::default())
         .manage(tools::ToolsState::default())
-        .manage(broadcast::BroadcastState::default())
         .setup(|app| {
             register_servers(app.handle());
             agent::start_local();
             agent::watch_wsl();
             tray::setup(app.handle())?;
+            tray::register_app_id(app.handle());
             appwin::setup(app.handle());
+            // A heartbeat for timers that must keep their pace while the window is minimized or
+            // hidden (AutoFix): the webview slows its own timers to once a minute then.
+            let beat = app.handle().clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(10));
+                let _ = tauri::Emitter::emit(&beat, "rex-heartbeat", ());
+            });
             // The window starts hidden. Self-tests keep it off-screen, out of the taskbar
             // and unable to take focus, so they never disturb the desktop.
             if let Some(w) = app.get_webview_window("main") {
+                webcrash::watch(&w);
                 if std::env::var_os("REX4W_AUTOTEST").is_some() {
                     let _ = w.set_focusable(false);
                     let _ = w.set_skip_taskbar(true);
@@ -492,6 +504,7 @@ pub fn run() {
             rex_autotest_report,
             tray::rex_tray_update,
             tray::rex_notify,
+            tray::rex_notify_click,
             local::rex_config_check,
             local::rex_resume_rule_add,
             local::rex_resume_rule_remove,
@@ -522,12 +535,15 @@ pub fn run() {
             git::rex_git_status,
             worktree::rex_worktree_info,
             worktree::rex_worktree_add,
+            worktree::rex_worktree_quick,
             worktree::rex_worktree_state,
             worktree::rex_worktree_remove,
             git::rex_git_diff,
             git::rex_pr_info,
             git::rex_gh_login,
             git::rex_claude_prs,
+            claude_at::rex_claude_at,
+            claude_at::rex_user_idle,
             git::rex_pr_detail,
             git::rex_pr_diff,
             git::rex_pr_act,
@@ -536,10 +552,11 @@ pub fn run() {
             git::rex_pr_check_log,
             files::rex_file_read,
             files::rex_file_write,
-            broadcast::rex_broadcast_input,
-            broadcast::rex_broadcast_stop,
             usage::usage_resources,
             usage::usage_claude,
+            usage::usage_wsl,
+            usage::statusline::usage_statusline,
+            usage::statusline::usage_statusline_set,
             usage::usage_claude_account,
             agent::agent_local_env,
             agent::agent_forward,

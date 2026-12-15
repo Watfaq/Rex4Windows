@@ -1,29 +1,62 @@
 // Reading and typing into terminal blocks anywhere, for the agent inbox, the
 // search over every terminal and the quick switcher.
+import { invoke } from "@tauri-apps/api/core";
 import { rex } from "./rex";
 import { formatBlock } from "./exportTerm";
 
 const T = "com.superlogical.terminal.";
 
-/** The last `bytes` of a block's screen and scrollback as plain text (whole lines). */
-export async function tailText(server: string, session: string, block: string, bytes = 24000): Promise<string> {
+/** The last `bytes` of a block's screen and scrollback as plain text, or with its styles as
+ * escape sequences ("vt") (whole lines). */
+export async function tailText(server: string, session: string, block: string, bytes = 24000, format: "text" | "vt" = "text"): Promise<string> {
+  for (let i = 0; ; i++) {
+    try {
+      return await readTail(server, session, block, bytes, format);
+    } catch (e) {
+      // The server keeps only the latest few results; with many reads at once this one may be gone.
+      if (i >= 4 || !/not_found.*result/.test(`${e}`)) throw e;
+      await new Promise((r) => setTimeout(r, 50 + Math.random() * 150));
+    }
+  }
+}
+
+async function readTail(server: string, session: string, block: string, bytes: number, format: "text" | "vt"): Promise<string> {
   const ids = { session_id: session, block_id: block };
   const first = await rex.call<{ content?: string; id?: number; total?: number; eof?: boolean }>(server, T + "format", {
     ...ids,
-    args: { format: "text", trim: true, unwrap: true, max_bytes: bytes },
+    args: { format, trim: true, unwrap: true, max_bytes: bytes },
   });
-  const head = first.content ?? "";
-  if (!first.id || first.eof === true) return head;
-  // Read the end. The offset may fall inside a character: drop the first (partial) line.
-  const offset = Math.max(0, (first.total ?? 0) - bytes);
-  try {
-    const part = await rex.call<{ data?: string }>(server, T + "blob_read", { ...ids, args: { id: first.id, offset, max_bytes: bytes } });
-    const s = part.data ?? "";
-    const nl = s.indexOf("\n");
-    return offset > 0 && nl >= 0 ? s.slice(nl + 1) : s;
-  } catch {
-    return head;
+  if (!first.id || first.eof === true) return first.content ?? "";
+  const read = (offset: number) => rex.call<{ data?: string; eof?: boolean }>(server, T + "blob_read", { ...ids, args: { id: first.id, offset, max_bytes: bytes } });
+  let at = Math.max(0, (first.total ?? 0) - bytes);
+  const partial = at > 0;
+  // An offset inside a character (Chinese, box lines: three bytes) is an error, or gives nothing:
+  // a byte or two further on then. A part is measured as JSON (an escape character is six bytes),
+  // so it may end before the end.
+  let s = "";
+  let off = 0;
+  for (let i = 0; i < 40; i++) {
+    let part: { data?: string; eof?: boolean } = {};
+    let err: unknown = new Error("the screen's text came back empty");
+    try {
+      part = await read(at);
+    } catch (e) {
+      if (/not_found/.test(`${e}`)) throw e;
+      err = e;
+    }
+    if (part.data) {
+      s += part.data;
+      at += new TextEncoder().encode(part.data).length;
+      off = 0;
+    } else if (!part.eof) {
+      if (++off > 3) throw err;
+      at++;
+    }
+    if (part.eof) break;
   }
+  // Without its first (partial) line.
+  const nl = s.indexOf("\n");
+  return partial && nl >= 0 ? s.slice(nl + 1) : s;
 }
 
 /** The last `n` lines that aren't blank at the end. */
@@ -41,6 +74,15 @@ export async function typeInto(server: string, session: string, block: string, t
     if (text) await new Promise((r) => setTimeout(r, 120));
     await rex.call(server, T + "write", { ...ids, args: { data: "\r" } });
   }
+}
+
+/** A message and Enter into a pane that isn't Claude Code's (that: claudeSend.ts), straight to the
+ * server by its id. */
+export async function sendMessage(server: string, session: string, block: string, text: string) {
+  const ids = { session_id: session, block_id: block };
+  await rex.call(server, T + "write", { ...ids, args: { data: text } });
+  await new Promise((r) => setTimeout(r, 150));
+  await rex.call(server, T + "write", { ...ids, args: { data: "\r" } });
 }
 
 export type TermRef = { server: string; session: string; block: string; label: string };

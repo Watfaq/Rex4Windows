@@ -133,8 +133,34 @@ pub struct Store {
     pub bytes_read: u64,
     pub lines: u64,
     pub scans: u64,
+    /// Bytes not read yet (a first read takes several scans).
+    pub behind: u64,
+    /// The account's use as Claude Code itself was told (rex4w-usage.json).
+    pub official: Option<Official>,
     pub error: Option<String>,
     pub root: String,
+}
+
+/// One quota window, from Claude Code's status line input.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct OfficialWindow {
+    pub used_percentage: f64,
+    /// Unix seconds, both.
+    pub resets_at: i64,
+    pub at: i64,
+}
+
+/// What scripts/claude-statusline/rex4w-statusline.sh keeps in `rex4w-usage.json`.
+#[derive(Deserialize, Serialize, Clone, Debug, PartialEq)]
+pub struct Official {
+    #[serde(default)]
+    pub host: String,
+    pub five_hour: Option<OfficialWindow>,
+    pub seven_day: Option<OfficialWindow>,
+}
+
+pub fn parse_official(text: &str) -> Option<Official> {
+    serde_json::from_str::<Official>(text.trim()).ok().filter(|o| o.five_hour.is_some() || o.seven_day.is_some())
 }
 
 // ---------------------------------------------------------------- parsing
@@ -362,7 +388,7 @@ impl Store {
         let mut buf = std::mem::take(&mut st.partial);
         buf.extend_from_slice(data);
         let mut start = 0;
-        while let Some(n) = buf[start..].iter().position(|&c| c == b'\n') {
+        while let Some(n) = memchr::memchr(b'\n', &buf[start..]) {
             let line = &buf[start..start + n];
             let line = line.strip_suffix(b"\r").unwrap_or(line);
             if !line.is_empty() {
@@ -466,6 +492,8 @@ impl Store {
             files: self.files.len(),
             records: self.recs.len(),
             bytes_read: self.bytes_read,
+            behind: self.behind,
+            official: self.official.clone(),
             lines: self.lines,
             scans: self.scans,
             error: self.error.clone(),
@@ -475,7 +503,7 @@ impl Store {
 }
 
 fn memfind(h: &[u8], n: &[u8]) -> bool {
-    h.windows(n.len()).any(|w| w == n)
+    memchr::memmem::find(h, n).is_some()
 }
 
 #[derive(Serialize, Debug, Clone)]
@@ -563,6 +591,8 @@ pub struct Summary {
     pub files: usize,
     pub records: usize,
     pub bytes_read: u64,
+    pub behind: u64,
+    pub official: Option<Official>,
     pub lines: u64,
     pub scans: u64,
     pub error: Option<String>,

@@ -203,7 +203,6 @@
     const isOpen = st === "OPEN";
     const n = `#${pr.number}`;
     const af = autofix.isOn(pr.url);
-    const w = autofix.watches[pr.url];
     const noClaude = !claudePanes.length;
     const items: MenuItem[] = [
       { label: "Open details", icon: "open", run: () => openPr(p) },
@@ -229,14 +228,17 @@
     if (isOpen) {
       items.push("sep", {
         label: af ? "Turn AutoFix off" : "Turn AutoFix on",
-        disabled: !af && noClaude,
         checked: af,
-        run: () => (af ? autofix.disable(pr.url) : autofix.enable({ url: pr.url, number: pr.number, server, session, block: claudePanes.includes(p.block) ? p.block : claudePanes[0], dir: dirOf(p) })),
+        run: () => {
+          if (af) return autofix.disable(pr.url);
+          // Said, not a menu item that doesn't react.
+          void autofix.choose(server, session, pr.url, blocks).then((c) => {
+            // No Claude Code pane, or not clear which one works on it: the PR view says so (no notice).
+            if ("none" in c || "ask" in c) return openPr(p);
+            autofix.enable({ url: pr.url, number: pr.number, server, session, block: c.block, dir: dirOf(p), picked: c.picked, conv: c.conv });
+          });
+        },
       });
-      if (af) {
-        items.push({ label: "AutoFix: ask first", checked: w?.mode === "ask", run: () => autofix.setMode(pr.url, "ask") });
-        items.push({ label: "AutoFix: auto-send when idle", checked: w?.mode === "auto", run: () => autofix.setMode(pr.url, "auto") });
-      }
       items.push(
         "sep",
         ...(pr.checks?.bad ? [{ label: "Re-run failed checks…", icon: "refresh" as const, run: () => confirmThen("Run failed checks again?", `Start the failed GitHub Actions jobs of ${n} again.`, "Run again", async () => {
@@ -290,7 +292,7 @@
                 <span class="l1">
                   {@render stateIcon(k)}
                   <span class="t">{p.pr.title ?? p.pr.url.replace(/^https:\/\/[^/]+\//, "")}</span>
-                  {#if autofix.isOn(p.pr.url)}<span class="afb" class:hot={!!autofix.watches[p.pr.url]?.pending} data-pr-autofix={autofix.watches[p.pr.url]?.pending ? "pending" : "on"} title={autofix.watches[p.pr.url]?.pending ? `AutoFix found: ${autofix.watches[p.pr.url]?.pending?.what.join("; ")}` : "AutoFix is watching it"}>AutoFix</span>{/if}
+                  {#if !autofix.isOn(p.pr.url) && (autofix.asks[p.pr.url] || autofix.watches[p.pr.url]?.paused)}<span class="afb hot" data-pr-autofix={autofix.asks[p.pr.url] ? "ask" : "paused"} title={autofix.asks[p.pr.url] ? "AutoFix: pick which Claude Code works on it (in the PR)" : `AutoFix paused: ${autofix.watches[p.pr.url]?.paused}`}>A?</span>{/if}{#if autofix.isOn(p.pr.url)}<span class="afb" class:hot={!!autofix.watches[p.pr.url]?.pending} data-pr-autofix={autofix.watches[p.pr.url]?.pending ? "pending" : "on"} title={autofix.watches[p.pr.url]?.pending ? `AutoFix found: ${autofix.watches[p.pr.url]?.pending?.what.join("; ")}${autofix.watches[p.pr.url]?.draft ? " (not sent: unsent draft in Claude's input box)" : ""}` : "AutoFix is watching it"}>AutoFix</span>{/if}
                 </span>
                 <span class="l2">
                   <span class="n">#{p.pr.number}</span>
@@ -767,7 +769,7 @@
   }
   .bar i.wait {
     background: var(--c-wait);
-    animation: pulse 1.6s ease-in-out infinite;
+    animation: pulse 1.6s steps(6) infinite;
   }
   .bar i.skip {
     background: var(--text-disabled);
@@ -902,7 +904,7 @@
     border: 1.5px solid var(--c-wait);
     border-right-color: transparent;
     border-radius: 50%;
-    animation: spin 0.9s linear infinite;
+    animation: spin 0.9s steps(10) infinite;
   }
   @keyframes spin {
     to {

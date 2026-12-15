@@ -209,6 +209,11 @@ export async function autotestT(name: string, out: Out, c: Ctx) {
     };
     const n0 = tabs().length;
     kd("N", "KeyN", { ctrl: true, shift: true });
+    // A menu (current folder or a new worktree, Terminal or Claude), the last choice focused: Enter.
+    const ntm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New tab"]'), 3000);
+    check(r, "ops: Ctrl+Shift+N opens the new-tab menu, Current folder · Terminal focused", !!ntm && document.activeElement?.textContent?.trim() === "Current folder · Terminal", document.activeElement?.textContent);
+    // Enter on the focused item (a button) is its click.
+    (document.activeElement as HTMLElement | null)?.click();
     check(r, "ops: Ctrl+Shift+N new tab, focused", !!(await until(() => tabs().length === n0 + 1 && at() === n0, 6000)), [tabs().length, at()]);
     const moving = c.activeWindow()!.window_id;
     kd("PageUp", "PageUp", { ctrl: true, shift: true });

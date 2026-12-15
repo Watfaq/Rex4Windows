@@ -6,6 +6,9 @@
 //!
 //! Self-tests (`REX4W_AUTOTEST`) never create the tray icon or show a toast:
 //! the summary and would-be toasts are printed as `AUTOTEST` lines instead.
+//!
+//! A click on a toast goes to the pane it is about, as a pick in the tray menu does. (The
+//! notification plugin shows toasts without listening for clicks, so a click did nothing.)
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -13,7 +16,6 @@ use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tauri_plugin_notification::NotificationExt;
 
 const TRAY_ID: &str = "main";
 /// Windows cuts tray tooltips at 127 characters.
@@ -23,6 +25,7 @@ const MENU_MAX: usize = 12;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct TrayItem {
     /// Menu text, e.g. `⏳ build — waiting for input`.
+    #[serde(default)]
     pub label: String,
     pub server: String,
     pub session_id: String,
@@ -114,6 +117,12 @@ pub fn show_main(app: &AppHandle) {
     }
 }
 
+/// Bring the window up, from minimized too, at an item's session, tab and pane.
+fn open_item(app: &AppHandle, item: &TrayItem) {
+    show_main(app);
+    let _ = app.emit("rex-tray-open", item);
+}
+
 /// Create the tray icon (not during self-tests).
 pub fn setup(app: &AppHandle) -> tauri::Result<()> {
     if autotest() {
@@ -132,8 +141,7 @@ pub fn setup(app: &AppHandle) -> tauri::Result<()> {
                     if let Some(i) = id.strip_prefix("open:").and_then(|n| n.parse::<usize>().ok()) {
                         let item = app.state::<TrayState>().items.lock().unwrap().get(i).cloned();
                         if let Some(item) = item {
-                            show_main(app);
-                            let _ = app.emit("rex-tray-open", &item);
+                            open_item(app, &item);
                         }
                     }
                 }
@@ -173,23 +181,132 @@ pub fn rex_tray_update(
     Ok(json!({"tooltip": tip, "menu": labels}))
 }
 
-/// Show a toast unless the main window has focus. Returns `shown`,
-/// `focused` (skipped), or `suppressed` (self-test: printed, not shown).
+/// A toast's content; `launch` is what a click on it brings back.
+fn toast_xml(title: &str, body: &str, launch: &str) -> String {
+    let esc = |s: &str| {
+        s.chars().filter(|c| !c.is_control() || *c == '\n').collect::<String>().replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;").replace('"', "&quot;")
+    };
+    format!(
+        r#"<toast activationType="foreground" launch="{}"><visual><binding template="ToastGeneric"><text>{}</text><text>{}</text></binding></visual></toast>"#,
+        esc(launch),
+        esc(title),
+        esc(body)
+    )
+}
+
+/// What a click on a toast does: `launch` as given to `toast_xml`.
+fn toast_clicked(app: &AppHandle, launch: &str) {
+    match serde_json::from_str::<TrayItem>(launch) {
+        Ok(item) => open_item(app, &item),
+        Err(_) => show_main(app),
+    }
+}
+
+/// Toasts shown lately, kept for as long as they may be clicked: one that is dropped tells nobody.
+#[cfg(windows)]
+static SHOWN: Mutex<std::collections::VecDeque<windows::UI::Notifications::ToastNotification>> = Mutex::new(std::collections::VecDeque::new());
+
+#[cfg(windows)]
+fn show_toast(app: &AppHandle, title: &str, body: &str, launch: &str) -> windows::core::Result<()> {
+    use windows::Data::Xml::Dom::XmlDocument;
+    use windows::Foundation::TypedEventHandler;
+    use windows::UI::Notifications::{ToastNotification, ToastNotificationManager};
+    use windows::core::HSTRING;
+    let xml = XmlDocument::new()?;
+    xml.LoadXml(&HSTRING::from(toast_xml(title, body, launch)))?;
+    let toast = ToastNotification::CreateToastNotification(&xml)?;
+    let (a, l) = (app.clone(), launch.to_string());
+    toast.Activated(&TypedEventHandler::new(move |_, _| {
+        let (a2, l) = (a.clone(), l.clone());
+        // Comes on a thread of Windows'; windows are the main thread's.
+        let _ = a.run_on_main_thread(move || toast_clicked(&a2, &l));
+        Ok(())
+    }))?;
+    ToastNotificationManager::CreateToastNotifierWithId(&HSTRING::from(app.config().identifier.as_str()))?.Show(&toast)?;
+    let mut shown = SHOWN.lock().unwrap();
+    shown.push_back(toast);
+    if shown.len() > 50 {
+        shown.pop_front();
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn show_toast(_: &AppHandle, _: &str, _: &str, _: &str) -> Result<(), String> {
+    Ok(())
+}
+
+/// Show a toast unless the main window has focus; a click on it goes to `target`'s pane. Returns
+/// `shown`, `focused` (skipped), or `suppressed` (self-test: printed, not shown).
 #[tauri::command]
-pub fn rex_notify(app: AppHandle, title: String, body: String) -> String {
+pub async fn rex_notify(app: AppHandle, title: String, body: String, target: Option<TrayItem>) -> Result<String, String> {
+    let launch = target.map(|t| json!(t).to_string()).unwrap_or_default();
     if autotest() {
-        println!("AUTOTEST {}", json!({"notify": {"title": title, "body": body}, "suppressed": true}));
-        return "suppressed".into();
+        println!("AUTOTEST {}", json!({"notify": {"title": title, "body": body, "launch": launch}, "suppressed": true}));
+        return Ok("suppressed".into());
     }
     let focused = app.get_webview_window("main").and_then(|w| w.is_focused().ok()).unwrap_or(false);
     if focused {
-        return "focused".into();
+        return Ok("focused".into());
     }
-    match app.notification().builder().title(&title).body(&body).show() {
+    Ok(match show_toast(&app, &title, &body, &launch) {
         Ok(()) => "shown".into(),
         Err(e) => format!("error: {e}"),
+    })
+}
+
+/// Self-tests: what a click on a toast with this target does (the window isn't brought up then).
+#[tauri::command]
+pub fn rex_notify_click(app: AppHandle, target: TrayItem) -> Result<(), String> {
+    if !autotest() {
+        return Err("only in self-tests".into());
+    }
+    toast_clicked(&app, &json!(target).to_string());
+    Ok(())
+}
+
+/// Windows shows a notification only from an app it knows: they are sent as the app's
+/// identifier (System.AppUserModel.ID), and an ID without
+/// a Start menu shortcut or a registration is dropped without an error. So the ID is registered
+/// for this user (HKCU\Software\Classes\AppUserModelId\<id>: name and icon), as installers do.
+/// Idempotent; skipped in self-tests and dev builds.
+#[cfg(windows)]
+pub fn register_app_id(app: &AppHandle) {
+    use windows_sys::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
+    if autotest() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else { return };
+    let dir = exe.parent().map(|d| d.display().to_string()).unwrap_or_default();
+    if dir.ends_with(r"\target\debug") || dir.ends_with(r"\target\release") {
+        return;
+    }
+    let id = app.config().identifier.clone();
+    // The icon, as a file Windows can read.
+    let icon = app.path().app_local_data_dir().ok().map(|d| d.join("notification-icon.png"));
+    if let Some(p) = &icon {
+        let _ = std::fs::create_dir_all(p.parent().unwrap());
+        let png: &[u8] = include_bytes!("../icons/128x128.png");
+        if std::fs::read(p).ok().as_deref() != Some(png) {
+            let _ = std::fs::write(p, png);
+        }
+    }
+    let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+    let key = wide(&format!(r"Software\Classes\AppUserModelId\{id}"));
+    let mut vals = vec![("DisplayName", app.package_info().name.clone())];
+    if let Some(p) = icon {
+        vals.push(("IconUri", p.display().to_string()));
+    }
+    for (name, v) in vals {
+        let (n, d) = (wide(name), wide(&v));
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, key.as_ptr(), n.as_ptr(), REG_SZ, d.as_ptr().cast(), (d.len() * 2) as u32);
+        }
     }
 }
+
+#[cfg(not(windows))]
+pub fn register_app_id(_: &AppHandle) {}
 
 #[cfg(test)]
 mod tests {
@@ -216,6 +333,20 @@ mod tests {
         assert_eq!(m[2], "p0");
         assert_eq!(m[2 + MENU_MAX], "…and 3 more");
         assert_eq!(m.last().unwrap(), "Quit");
+    }
+
+    /// What a toast carries comes back whole from its XML, whatever is in it (nothing is shown).
+    #[cfg(windows)]
+    #[test]
+    fn toast_carries_its_pane() {
+        use windows::{Data::Xml::Dom::XmlDocument, UI::Notifications::ToastNotification, core::HSTRING};
+        let t = TrayItem { label: String::new(), server: "ssh://a@b".into(), session_id: "session:1".into(), block_id: Some("block:2".into()) };
+        let xml = XmlDocument::new().unwrap();
+        xml.LoadXml(&HSTRING::from(toast_xml("Finished", "a <b> & \"c\"\u{1b} 好", &json!(t).to_string()))).unwrap();
+        let doc = ToastNotification::CreateToastNotification(&xml).unwrap().Content().unwrap();
+        let launch = doc.DocumentElement().unwrap().GetAttribute(&HSTRING::from("launch")).unwrap().to_string();
+        assert_eq!(serde_json::from_str::<TrayItem>(&launch).unwrap(), t);
+        assert_eq!(doc.DocumentElement().unwrap().InnerText().unwrap().to_string(), "Finisheda <b> & \"c\" 好");
     }
 
     #[test]

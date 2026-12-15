@@ -72,6 +72,8 @@ class PrStore {
       this.me[server] = await invoke<string>("rex_gh_login", { server, path: dir });
     } catch {
       this.me[server] = "";
+      // Not for good: asked again after a while.
+      setTimeout(() => this.asking.delete(server), 60_000);
     }
   }
 
@@ -124,7 +126,7 @@ class PrStore {
   /** Whether Claude Code runs in the pane. */
   isClaude(server: string, session: string, block: string) {
     const i = procs.get(server, session, block);
-    return isClaudeProc(i?.fg) || /claude/i.test(progs.get(server, session, block)?.app ?? "");
+    return isClaudeProc(i?.fg) || /claude/i.test(progs.get(server, session, block)?.app ?? progs.appOf(server, session, block) ?? "");
   }
 
   /** The Claude Code session running in a pane, among those of its folder: the one whose title
@@ -200,7 +202,7 @@ class PrStore {
    * those the session mentions (most often first). Looked up in the background when needed. */
   ofPane(server: string, session: string, block: string): PanePr[] {
     // Panes of tabs and sessions not shown yet: learn what runs there.
-    if (!procs.get(server, session, block)) queueMicrotask(() => procs.ensure(server, session, block));
+    if (procs.get(server, session, block)?.fg === undefined) queueMicrotask(() => procs.ensure(server, session, block));
     const dir = this.dirOf(server, session, block);
     const out: PanePr[] = [];
     const add = (x: PanePr) => !out.some((o) => o.pr.url === x.pr.url) && out.push(x);

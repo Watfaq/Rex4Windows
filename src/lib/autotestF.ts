@@ -1,6 +1,6 @@
-// REX4W_AUTOTEST=f-prompt | f-broadcast | f-focus | f-multi | f-all
+// REX4W_AUTOTEST=f-prompt | f-focus | f-multi | f-all
 //
-// Self-tests for prompts (rex.ui), broadcast input, focus back/forward and
+// Self-tests for prompts (rex.ui), focus back/forward and
 // cross-host actions. Run against a throwaway server only (REX_PIPE makes it
 // "This PC"); its init.lua must define the f_* actions (see README). f-multi
 // also needs a second throwaway server on http://127.0.0.1:7397, which it adds
@@ -8,7 +8,6 @@
 // destroyed. Only prompts from "This PC" are answered.
 import { invoke } from "@tauri-apps/api/core";
 import { rex, type ServerInfo, type View, type Win } from "./rex";
-import { broadcast } from "./broadcast.svelte";
 import type { FocusNav } from "./focusNav.svelte";
 import type MultiRun from "./MultiRun.svelte";
 import type ClientRequests from "./ClientRequests.svelte";
@@ -112,7 +111,6 @@ export async function autotestF(name: string, report: Record<string, unknown>, c
   await waitFor(() => c.servers().find((s) => s.id === S)?.status === "connected", 10000);
 
   if (all || name === "f-prompt") await prompts(c, step, detail);
-  if (all || name === "f-broadcast") await broadcastTest(c, step, detail);
   if (all || name === "f-focus") await focusTest(c, step, detail);
   if (all || name === "f-multi") await multiTest(c, step, detail);
 
@@ -233,88 +231,6 @@ async function prompts(c: Ctx, step: Step, detail: Record<string, unknown>) {
       return r?.err === "timeout" && !!gone && Date.now() - t0 < 15000;
     });
   }
-}
-
-// ---------------------------------------------------------------- broadcast
-async function broadcastTest(c: Ctx, step: Step, detail: Record<string, unknown>) {
-  await c.newSession(S, `${PREFIX}bc`);
-  await c.sleep(2500);
-  const A = focused(c)!;
-  await c.split("horizontal");
-  await c.sleep(2500);
-  const B = focused(c)!;
-  detail.panes = { A: A.slice(-6), B: B.slice(-6) };
-  /** Focus a pane by its cell in the title bar's pane map; the bar then acts on it. */
-  const focusFromBar = async (b: string) => {
-    $(`.panes .ph [data-map-block="${b}"]`)?.click();
-    await waitFor(() => $(".panes .ph")?.dataset.block === b && focused(c) === b);
-  };
-
-  await step("broadcast.menu.tab", async () => {
-    // Toolbar: broadcast menu -> "All panes in this tab".
-    const btn = $$(".navtools button").find((b) => b.getAttribute("aria-label") === "Broadcast input to several panes")!;
-    btn.click();
-    const item = await waitFor(() => $$(".navtools .menu button").find((b) => b.textContent?.includes("All panes in this tab")));
-    item!.click();
-    await c.sleep(300);
-    detail.frames1 = $$(".bc-frame").length;
-    detail.pill1 = $(".bc-pill")?.textContent?.trim();
-    return broadcast.blocks.length === 2 && $$(".bc-frame").length === 2 && !!$(".bc-pill");
-  });
-
-  await step("broadcast.keys", async () => {
-    await typeLine(c, "echo bc-one");
-    await c.sleep(1000);
-    const a = c.screenOf(A).join("\n"), b = c.screenOf(B).join("\n");
-    detail.keysA = c.screenOf(A);
-    return a.includes("bc-one") && b.includes("bc-one");
-  });
-
-  await step("broadcast.toggle.off", async () => {
-    // Take A out with the title bar's button (focus A from the pane map, then
-    // back to B); typing in B stays in B.
-    await focusFromBar(A);
-    $(".panes .ph .bc-toggle")!.click();
-    await focusFromBar(B);
-    await c.sleep(300);
-    const frames = $$(".bc-frame").length;
-    await typeLine(c, "echo bc-two");
-    await c.sleep(1000);
-    const a = c.screenOf(A).join("\n"), b = c.screenOf(B).join("\n");
-    detail.toggleOff = { frames, group: broadcast.blocks.length };
-    return frames === 1 && !a.includes("bc-two") && b.includes("bc-two");
-  });
-
-  await step("broadcast.other.tab", async () => {
-    await focusFromBar(A);
-    $(".panes .ph .bc-toggle")!.click(); // A back in: A, B
-    await c.newTab();
-    await c.sleep(2500);
-    const C = focused(c)!;
-    // A single pane's title bar is hidden but still there.
-    $(".panes .ph .bc-toggle")!.click(); // A, B, C (C in another tab)
-    await c.sleep(300);
-    await typeLine(c, "echo bc-three");
-    // Paste through xterm (onData) as well.
-    (window as any).__rexTerms[C].paste("echo bc-paste");
-    keyEvent($(".pane.focused textarea")!, "Enter", "Enter");
-    await c.sleep(2000);
-    const a = await contentOf(c, A), b = await contentOf(c, B), cc = c.screenOf(C).join("\n");
-    detail.otherTab = { group: broadcast.blocks.length, mirrored: broadcast.mirrored, a: a.split("\n").filter((l) => l.includes("bc-")) };
-    return broadcast.blocks.length === 3 && a.includes("bc-three") && b.includes("bc-three") && cc.includes("bc-three") && a.includes("bc-paste") && b.includes("bc-paste");
-  });
-
-  await step("broadcast.stop", async () => {
-    $<HTMLButtonElement>(".bc-pill")!.click();
-    await c.sleep(300);
-    await typeLine(c, "echo bc-four");
-    await c.sleep(1000);
-    const a = await contentOf(c, A);
-    return broadcast.blocks.length === 0 && !$(".bc-pill") && $$(".bc-frame").length === 0 && !a.includes("bc-four");
-  });
-
-  await rex.call(S, "session.destroy", { session_id: c.current()!.session_id }).catch(() => {});
-  await c.sleep(1000);
 }
 
 // ---------------------------------------------------------------- focus back/forward

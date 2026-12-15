@@ -19,8 +19,9 @@
   import { popover } from "./popover.svelte";
   import { untrack } from "svelte";
 
-  type Props = { items: MenuItem[]; open: boolean; onclose: () => void; align?: "left" | "right"; label?: string };
-  let { items, open, onclose, align = "right", label = "Menu" }: Props = $props();
+  type Props = { items: MenuItem[]; open: boolean; onclose: () => void; align?: "left" | "right"; label?: string; initial?: number };
+  /** `initial`: which enabled item has the focus when it opens (default the first). */
+  let { items, open, onclose, align = "right", label = "Menu", initial = 0 }: Props = $props();
   let el = $state<HTMLDivElement>();
   // Only one popover open at a time; also closes on Escape, window blur and tab switch.
   popover(() => open, () => onclose(), () => el?.parentElement);
@@ -32,7 +33,8 @@
   });
   $effect(() => {
     if (!open || !el) return;
-    el.querySelector<HTMLButtonElement>("button:not(:disabled)")?.focus();
+    const enabled = [...el.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")];
+    (enabled[untrack(() => initial)] ?? enabled[0])?.focus();
     // Inside the window.
     // Its layout size: the pop-in animation scales it, so the box measured now is smaller.
     const b = el.getBoundingClientRect();

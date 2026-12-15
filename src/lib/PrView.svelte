@@ -26,7 +26,8 @@
   import { renderMarkdown } from "$lib/g/files";
   import { rex } from "$lib/rex";
   import { prs, type PrTarget } from "./pr.svelte";
-  import { autofix, messageOf, type AutoMode } from "./autofix.svelte";
+  import { autofix, messageOf } from "./autofix.svelte";
+  import { pasteAndEnter, putInBox } from "./claudeSend";
   import Icon from "$lib/ui/Icon.svelte";
   import Menu, { type MenuItem } from "$lib/ui/Menu.svelte";
   import { clip } from "./clip";
@@ -367,11 +368,44 @@
   const watch = $derived(autofix.watches[url]);
   const afOn = $derived(!!watch && !watch.off);
   let afLogOpen = $state(false);
-  function toggleAutofix() {
+  /** Why AutoFix can't be turned on now, said where the switch is (it used to just not react). */
+  let afWhy = $state("");
+  /** Claude panes to pick from when it isn't clear which one works on this PR. */
+  let afPick = $state<string[]>([]);
+  // Also what AutoFix noted by itself, quietly (no notices): the panes to pick from, why it paused.
+  const afPicks = $derived(afPick.length ? afPick : (autofix.asks[url] ?? []));
+  const afWhyNow = $derived(afWhy || (watch?.paused ? `Paused: ${watch.paused}. What it found wasn't sent; turn it on again to go on.` : afPicks.length ? "Which Claude Code works on this PR? AutoFix sends only there:" : ""));
+  let afBusy = false;
+  async function toggleAutofix(e?: Event) {
+    const box = e?.currentTarget instanceof HTMLInputElement ? e.currentTarget : null;
+    if (afBusy) return void (box && (box.checked = afOn));
+    afWhy = "";
+    afPick = [];
     if (afOn) return autofix.disable(url);
-    const b = claudePanes.includes(target.block) ? target.block : claudePanes[0];
-    if (!b) return;
-    autofix.enable({ url, number: d?.number, server, session: target.session, block: b, dir });
+    if (box) box.checked = false;
+    afBusy = true;
+    try {
+      await turnOn();
+    } finally {
+      afBusy = false;
+    }
+  }
+  async function turnOn() {
+    const why = !d ? "The PR is still loading: try again in a moment." : !open_ ? `The PR is ${(d.state ?? "").toLowerCase() || "not open"}: AutoFix is for open PRs.` : "";
+    if (why) return void (afWhy = why);
+    const c = await autofix.choose(server, target.session, url, target.blocks);
+    if ("none" in c) return void (afWhy = "No Claude Code pane in this session: start Claude Code in one of its panes (it is found by its process or its status), then turn AutoFix on.");
+    if ("ask" in c) {
+      afPick = c.ask;
+      afWhy = c.ask.length ? "Which Claude Code works on this PR? AutoFix sends only there:" : "";
+      return;
+    }
+    autofix.enable({ url, number: d?.number, server, session: target.session, block: c.block, dir, picked: c.picked, conv: c.conv });
+  }
+  function pickAutofix(b: string) {
+    afPick = [];
+    afWhy = "";
+    autofix.enable({ url, number: d?.number, server, session: target.session, block: b, dir, picked: true });
   }
   let sendOpen = $state(false);
   let sendTo = $state("");
@@ -396,6 +430,9 @@
     const talk = t.comments.map((c) => `${c.author ?? "?"}: ${c.body ?? ""}`).join("\n\n");
     return `A review thread on ${head()}\n\n${where(t)}${code ? `\n${fence(code, t.path)}` : ""}\n\n${talk}\n\nPlease address it.`;
   }
+  function noteMessage(who: string | undefined, body: string): string {
+    return `${who ?? "?"} wrote on ${head()}:\n\n${body.trim()}\n\nPlease address it.`;
+  }
   function logMessage(): string {
     return `A check failed on ${head()}: ${log?.name}\n\nThe end of its log:\n\`\`\`\n${log?.text ?? ""}\n\`\`\`\n\nPlease find the cause and fix it.`;
   }
@@ -409,16 +446,20 @@
     if (!s || !sendTo) return;
     sendOpen = false;
     if (s.autofix) {
-      autofix.setBlock(url, sendTo);
+      await autofix.setBlock(url, sendTo);
       const ok = await autofix.send(url, submit, s.text);
-      note = ok ? { ok: true, text: `${submit ? "Sent" : "Pasted"} the AutoFix findings ${submit ? "to" : "into"} ${blockLabel(sendTo)}.` } : { ok: false, text: "Couldn't send (see the AutoFix log)." };
+      note = ok ? { ok: true, text: `${submit ? "Sent" : "Pasted"} the AutoFix findings ${submit ? "to" : "into"} ${blockLabel(sendTo)}.` } : { ok: false, text: watch?.draft ? "Not sent: there is an unsent draft in Claude's input box." : `Not sent: ${watch?.paused ?? watch?.hold ?? "see the AutoFix log"}.` };
       send = null;
       return;
     }
     try {
-      const items: object[] = [{ paste: s.text }];
-      if (submit) items.push({ write: "\r" });
-      await invoke("rex_input", { server, sessionId: target.session, blockId: sendTo, items });
+      const pane = { server, session: target.session, block: sendTo };
+      const r = submit ? await pasteAndEnter(pane, s.text, { turn: true }) : void (await putInBox(pane, s.text));
+      if (r && r !== "sent") {
+        note = { ok: false, text: r === "busy" ? "Not sent: there is an unsent draft in Claude's input box, or the box isn't on its screen now." : r === "left" ? `Not sent: it is in the input box of ${blockLabel(sendTo)}, but Enter didn't take. Press Enter there.` : `Not sent: it didn't show up in the input box of ${blockLabel(sendTo)}.` };
+        send = null;
+        return;
+      }
       note = { ok: true, text: `${submit ? "Sent" : "Pasted"} ${s.what} ${submit ? "to" : "into"} ${blockLabel(sendTo)}${submit ? "" : " (not sent: press Enter there)"}.` };
       if (s.clear) {
         drafts = [];
@@ -526,7 +567,7 @@
       {#if watch?.pending}
         <div class="afp" data-autofix-pending={watch.pending.what.length}>
           <Icon name="warning" size={14} />
-          <span>AutoFix found <b>{watch.pending.what.join("; ")}</b>{watch.mode === "auto" ? " (goes to Claude when it is idle)" : ""}.</span>
+          <span>AutoFix found <b>{watch.pending.what.join("; ")}</b>{watch.draft || watch.hold || watch.paused ? "" : watch.mode === "auto" ? " (goes to Claude when its turn ends)" : ""}.{#if watch.draft} <span data-autofix-draft>Not sent: there is an unsent draft in Claude's input box. It goes when the box is empty.</span>{:else if watch.hold && !watch.paused} <span data-autofix-hold>Not sent yet: {watch.hold}.</span>{/if}</span>
           <span class="grow"></span>
           <Button size="sm" variant="accent" data-autofix-send onclick={() => watch?.pending && openSend(messageOf(watch.pending), "the AutoFix findings", false, true)}>Send to Claude…</Button>
           <Button size="sm" data-autofix-dismiss onclick={() => autofix.dismiss(url)}>Dismiss</Button>
@@ -540,24 +581,18 @@
         </div>
         <span class="grow"></span>
         <div class="af" class:on={afOn} data-autofix={afOn ? watch?.mode : "off"}>
-        <label class="sw" title={claudePanes.length || afOn ? "AutoFix: watch this PR; failed checks, new review comments and conflicts go to Claude. Never pushes or comments." : "AutoFix needs a Claude Code pane in this tab"}>
-          <input type="checkbox" data-autofix-toggle checked={afOn} disabled={!afOn && (!claudePanes.length || !open_)} onchange={toggleAutofix} />
+        <label class="sw" title="AutoFix: watch this PR; failed checks, new review comments and conflicts go straight to Claude when no turn is running. Never pushes or comments.">
+          <input type="checkbox" data-autofix-toggle checked={afOn} onchange={toggleAutofix} />
           <span class="track"><span class="thumb"></span></span>
           <b>AutoFix</b>
         </label>
         {#if afOn && watch}
-          <select data-autofix-mode value={watch.mode} onchange={(e) => autofix.setMode(url, (e.currentTarget as HTMLSelectElement).value as AutoMode)}>
-            <option value="ask">Ask first</option>
-            <option value="auto">Auto-send when Claude is idle</option>
-          </select>
-          {#if claudePanes.length > 1}
-            <select data-autofix-pane value={watch.block} onchange={(e) => autofix.setBlock(url, (e.currentTarget as HTMLSelectElement).value)}>
-              {#each claudePanes as b (b)}<option value={b}>{blockLabel(b)}</option>{/each}
-            </select>
-          {:else}
-            <span class="muted">→ {blockLabel(watch.block)}</span>
-          {/if}
+          <span class="muted" data-autofix-to={watch.block} title="AutoFix sends only to the conversation in this pane; if another one is opened there, AutoFix pauses">→ {autofix.where(watch)}</span>
           <span class="muted">{watch.lastLook ? `looked ${new Date(watch.lastLook).toLocaleTimeString()}` : "looking…"}</span>
+        {/if}
+        {#if afWhyNow && !afOn}<span class="afwhy" data-autofix-why>{afWhyNow}</span>{/if}
+        {#if afPicks.length && !afOn}
+          {#each afPicks as b (b)}<button class="lnk" data-autofix-pick={b} onclick={() => pickAutofix(b)}>{autofix.where({ server, session: target.session, block: b })}</button>{/each}
         {/if}
         {#if watch?.log.length}<button class="lnk" data-autofix-logbtn onclick={() => (afLogOpen = !afLogOpen)}>Log ({watch.log.length})</button>{/if}
         </div>
@@ -670,6 +705,7 @@
                       {@render time(t.at)}
                     </div>
                     {#if t.body?.trim()}<div class="md eb">{@html md(t.body)}</div>{/if}
+                    {#if t.body?.trim() && claudePanes.length}<div class="acts foot"><Button size="sm" icon="agents" data-pr-note-send onclick={() => openSend(noteMessage(t.who, t.body ?? ""), `the ${t.kind} by ${t.who}`)}>Send to Claude</Button></div>{/if}
                   </div>
                 {/if}
               </div>
@@ -1609,7 +1645,7 @@
     border: 1.5px solid var(--c-wait);
     border-right-color: transparent;
     border-radius: 50%;
-    animation: spin 0.9s linear infinite;
+    animation: spin 0.9s steps(10) infinite;
   }
   @keyframes spin {
     to {
@@ -2406,5 +2442,9 @@
     .spin {
       animation: none;
     }
+  }
+  .afwhy {
+    color: var(--warning, #c27c0e);
+    font-size: 12px;
   }
 </style>

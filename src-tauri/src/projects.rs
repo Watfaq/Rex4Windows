@@ -362,7 +362,7 @@ fn wsl_roots(roots: &[String]) -> Vec<String> {
     roots.iter().filter(|r| r.as_str() == "~" || r.starts_with("~/") || r.starts_with('/')).cloned().collect()
 }
 
-fn is_docker(distro: &str) -> bool {
+pub(crate) fn is_docker(distro: &str) -> bool {
     distro.to_ascii_lowercase().starts_with("docker-desktop")
 }
 

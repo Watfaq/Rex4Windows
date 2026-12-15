@@ -7,14 +7,21 @@
 // (comment, approve, re-run failed, check out in the pane, merge). Nothing
 // when there is no PR, and why. Then the key bar. Only a session it makes on
 // the throwaway test server.
+import { promptOf } from "./claudeReady";
+import { clean, mine, pasteAndEnter } from "./claudeSend";
+import { tailText } from "./termText";
+import { touch, forget } from "./presence";
+import { invoke } from "@tauri-apps/api/core";
 import { tick } from "svelte";
-import { rex, type Win } from "./rex";
+import { rex, SHELL, type Win } from "./rex";
 import { restore } from "./restore.svelte";
 import { prs } from "./pr.svelte";
 import { procs } from "./procinfo.svelte";
-import { settings } from "./settings.svelte";
+import { settings, setSetting } from "./settings.svelte";
+import { listen } from "@tauri-apps/api/event";
 import { autofix } from "./autofix.svelte";
 import { status } from "./status.svelte";
+import { toasts } from "./notify.svelte";
 
 type Out = Record<string, any>;
 type Ctx = {
@@ -175,7 +182,7 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
 
     // A Claude pane whose title matches no session: the latest session no pane matched.
     await stop();
-    await write(`node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Something else"\r`);
+    await write(`node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Something else" s95\r`);
     await until(() => rows() === "42,95", 25000);
     check(r, "claude: no title match, the latest unmatched session", rows() === "42,95", rows());
 
@@ -286,59 +293,446 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
     click("[data-pr-thread-send]");
     await until(() => q("[data-pr-send-submit]"), 4000);
     click("[data-pr-send-submit]");
-    const sent = await until(async () => /201~\\r"|GOT "\\r"/.test(await screen(sid, b)), 8000);
+    // What was pasted before waits in the box: it isn't added to that.
+    const full = await until(() => /Not sent: there is an unsent draft/.test(q("[data-pr-note]")?.textContent ?? ""), 8000);
+    check(r, "claude: not added to a draft in the box, and said", !!full && !/A review thread on/.test(await screen(sid, b)), q("[data-pr-note]")?.textContent);
+    await rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: b, args: { data: "\x02" } });
+    await c.sleep(500);
+    click("[data-pr-thread-send]");
+    await until(() => q("[data-pr-send-submit]"), 4000);
+    click("[data-pr-send-submit]");
+    const sent = await until(async () => /SENT "A review thread on/.test(await screen(sid, b)) && /^Sent/.test(q("[data-pr-note]")?.textContent?.trim() ?? ""), 8000);
     check(r, "claude: paste and send presses Enter", !!sent, (await screen(sid, b)).slice(-300));
     // AutoFix: off until turned on; asks first; each finding once; auto-send only into an idle Claude.
     const U42 = "https://github.com/example/repo/pull/42";
     autofix.stop();
     autofix.reset();
+    // Turned on by hand below; the setting's own part is tested on its own (auto:).
+    setSetting("autofix.auto", false);
+    let beats = 0;
+    const unBeat = await listen("rex-heartbeat", () => beats++);
     autofix.every = 1500;
     autofix.gap = 0;
+    autofix.away = 0;
+    autofix.most = 1000;
     check(r, "autofix: off at first", q("[data-autofix]")?.getAttribute("data-autofix") === "off" && !autofix.isOn(U42));
+    // No Claude pane in the tab: the switch says so (it used to do nothing).
+    const realIs = prs.isClaude.bind(prs);
+    prs.isClaude = (() => false) as typeof prs.isClaude;
+    await tick();
+    click("[data-autofix-toggle]");
+    await until(() => /No Claude Code pane/.test(q("[data-autofix-why]")?.textContent ?? ""), 5000);
+    check(r, "autofix: without a Claude pane it says why", !autofix.isOn(U42) && /No Claude Code pane/.test(q("[data-autofix-why]")?.textContent ?? "") && !q<HTMLInputElement>("[data-autofix-toggle]")?.checked, q("[data-autofix-why]")?.textContent);
+    prs.isClaude = realIs;
+    await tick();
+    check(r, "autofix: no ask-first choice any more", !q("[data-autofix-mode]") && ![...document.querySelectorAll("option")].some((o) => /Ask first/i.test(o.textContent ?? "")));
     click("[data-autofix-toggle]");
     await tick();
-    const found = await until(() => q("[data-autofix-pending]"), 15000);
-    check(r, "autofix: a failed check is found, waiting to be sent (ask first)", !!found && /CI failure: CI \/ test/.test(found.textContent ?? ""), { text: found?.textContent, log: autofix.get(U42)?.log });
-    check(r, "autofix: existing comments count as seen", !/comment by|review by|review comment/.test(found?.textContent ?? ""), found?.textContent);
-    check(r, "autofix: ask first pastes nothing", !/AutoFix for PR/.test(await screen(sid, b)));
-    check(r, "autofix: shown on the list row", q("[data-pr-row='42'] [data-pr-autofix]")?.getAttribute("data-pr-autofix") === "pending");
-    click("[data-autofix-send]");
-    const afText = await until(() => q<HTMLTextAreaElement>("[data-pr-send-text]"), 4000);
-    check(r, "autofix: the message has the failed job and its log", !!afText && /Check failed: CI \/ test/.test(afText.value) && /assertion failed: logged_in/.test(afText.value) && /Don't merge/.test(afText.value), afText?.value);
-    click("[data-pr-send-submit]");
-    const afSent = await until(async () => /GOT .*AutoFix for PR #42/.test(await screen(sid, b)), 8000);
-    check(r, "autofix: sent to the Claude pane", !!afSent, (await screen(sid, b)).slice(-400));
-    await until(() => !q("[data-autofix-pending]"), 4000);
+    // A failed check goes straight to the idle Claude pane, pasted and sent.
+    const afSent = await until(async () => /SENT "AutoFix for PR #42/.test((await screen(sid, b)).replace(/\n/g, "")) && /Sent CI failure/.test(autofix.get(U42)?.log.map((l) => l.text).join("|") ?? ""), 15000);
+    const afScreen = (await screen(sid, b)).replace(/\n/g, "");
+    check(r, "autofix: a failed check goes straight to Claude", !!afSent && /Sent CI failure: CI \/ test/.test(autofix.get(U42)?.log.map((l) => l.text).join("|") ?? ""), { log: autofix.get(U42)?.log, screen: afScreen.slice(-400) });
+    check(r, "autofix: the message has the failed job and its log", /Check failed: CI \/ test/.test(afScreen) && /assertion failed: logged_in/.test(afScreen), afScreen.slice(-600));
+    check(r, "autofix: existing comments count as seen", !/comment by|review by|review comment/.test(autofix.get(U42)?.log.map((l) => l.text).join("|") ?? ""), autofix.get(U42)?.log);
+    await until(() => q("[data-pr-row='42'] [data-pr-autofix]")?.getAttribute("data-pr-autofix") === "on", 5000);
+    check(r, "autofix: shown on the list row", q("[data-pr-row='42'] [data-pr-autofix]")?.getAttribute("data-pr-autofix") === "on");
     await c.sleep(4000);
-    check(r, "autofix: the same failure isn't found again", !q("[data-autofix-pending]") && (autofix.get(U42)?.log.filter((l) => /^Found/.test(l.text)).length ?? 0) === 1, autofix.get(U42)?.log);
-    // Auto-send: a new comment goes straight to Claude (idle), pasted and sent.
-    const modeSel = q<HTMLSelectElement>("[data-autofix-mode]")!;
-    modeSel.value = "auto";
-    modeSel.dispatchEvent(new Event("change", { bubbles: true }));
-    await tick();
+    check(r, "autofix: the same failure isn't found again", (autofix.get(U42)?.log.filter((l) => /^Found/.test(l.text)).length ?? 0) === 1, autofix.get(U42)?.log);
+    // A new comment goes straight to Claude too.
     click("[data-pr-tab='conversation']");
     await until(() => q("[data-pr-text]"), 4000);
     const ta0 = q<HTMLTextAreaElement>("[data-pr-text]")!;
-    ta0.value = "Please rename the flag";
+    ta0.value = "as rev: Please rename the flag";
     ta0.dispatchEvent(new Event("input", { bubbles: true }));
     await tick();
     // While Claude Code is working, it waits.
-    const realGet = status.get.bind(status);
-    status.get = ((s: string, se: string, bl: string) => (bl === b ? { state: "working", since: Date.now() } : realGet(s, se, bl))) as typeof status.get;
+    const realOwn = status.ownState.bind(status);
+    status.ownState = ((s: string, se: string, bl: string) => (bl === b ? "working" : realOwn(s, se, bl))) as typeof status.ownState;
+    await write("\x05");
     click("[data-pr-action='comment']");
     await until(() => q("[data-pr-ask='comment']"), 4000);
     click("[data-confirm-ok]");
     const waiting = await until(() => q("[data-autofix-pending]"), 10000);
     await c.sleep(3500);
     check(r, "autofix: auto-send waits while Claude is working", !!waiting && !/Please rename the flag/.test(await screen(sid, b)), { log: autofix.get(U42)?.log });
-    status.get = realGet;
-    const auto =await until(async () => /Please rename the flag/.test(await screen(sid, b)) && /Sent comment by me/.test(autofix.get(U42)?.log.map((l) => l.text).join("|") ?? ""), 15000);
+    status.ownState = realOwn;
+    await write("\x06");
+    const auto = await until(async () => /SENT "AutoFix[^]*Please rename the flag/.test((await screen(sid, b)).replace(/\n/g, "")) && /Sent comment by rev/.test(autofix.get(U42)?.log.map((l) => l.text).join("|") ?? ""), 15000);
     check(r, "autofix: auto-send pastes a new comment into idle Claude and presses Enter", !!auto, { log: autofix.get(U42)?.log, screen: (await screen(sid, b)).slice(-300) });
     click("[data-autofix-logbtn]");
     await tick();
-    check(r, "autofix: a log of what it did", /Sent comment by me/.test(q("[data-autofix-log]")?.textContent ?? "") && /Sent CI failure/.test(q("[data-autofix-log]")?.textContent ?? ""), q("[data-autofix-log]")?.textContent);
-    // Back to asking first for the rest (the pane becomes a shell later; it must not get anything).
-    autofix.setMode(U42, "ask");
+    check(r, "autofix: a log of what it did", /Sent comment by rev/.test(q("[data-autofix-log]")?.textContent ?? "") && /Sent CI failure/.test(q("[data-autofix-log]")?.textContent ?? ""), q("[data-autofix-log]")?.textContent);
+    // The user's own account is left out, whoever wrote it (Claude Code posts as the user): no loop.
+    // The same thing again isn't news either, and after so many messages in an hour it pauses.
+    {
+      const said = () => autofix.get(U42)?.log.map((l) => l.text).join("|") ?? "";
+      const got = async () => (await screen(sid, b)).replace(/\n/g, "");
+      const post = async (body: string) => {
+        await invoke("rex_pr_act", { server: S, path: autofix.get(U42)!.dir, url: U42, action: "comment", body, method: null, runs: [] }).catch((e) => (r.postError = `${e}`));
+        if (!body.startsWith("set ")) await autofix.look(U42);
+      };
+      const log0 = autofix.get(U42)!.log.length;
+      await post("Done in 1eb8738e: the old name still works.");
+      await post("as rev: Is the old flag name still in the docs?");
+      const theirs = await until(async () => /SENT "AutoFix[^]*Is the old flag name still in the docs/.test(await got()), 15000);
+      check(r, "own: a comment from the user's own account isn't sent, said in the log", /Left out, from your own account: comment by me/.test(said()) && !/old name still works/.test(await got()), { log: autofix.get(U42)?.log });
+      check(r, "own: someone else's is", !!theirs, { log: autofix.get(U42)?.log });
+      const me = prs.me[S];
+      const who = prs.whoAmI.bind(prs);
+      prs.me[S] = "";
+      prs.whoAmI = (async () => {}) as typeof prs.whoAmI;
+      await post("as rev: And in the changelog, is it there too?");
+      await c.sleep(2500);
+      const held = !/in the changelog/.test(await got());
+      prs.me[S] = me;
+      prs.whoAmI = who;
+      await autofix.look(U42);
+      const then = await until(async () => /SENT "AutoFix[^]*in the changelog/.test(await got()), 15000);
+      check(r, "own: while the user's account isn't known, comments wait", held && !!then, { held, log: autofix.get(U42)?.log });
+      // The same text by the same account again; the same check failing again on the same commit.
+      await until(() => !autofix.get(U42)?.pending, 8000);
+      const finds = () => autofix.get(U42)!.log.slice(log0).filter((l) => /^Found/.test(l.text)).map((l) => l.text);
+      const n0 = finds().length;
+      await post("as rev: And in the changelog, is it there too?");
+      await post("set job=3");
+      await autofix.look(U42);
+      await c.sleep(2500);
+      check(r, "once: the same comment again, or the same check on the same commit, isn't sent again", finds().length === n0 && !autofix.get(U42)?.pending, { finds: finds() });
+      await post("set oid=bbbb");
+      await autofix.look(U42);
+      const next = await until(() => finds().length === n0 + 1, 8000);
+      check(r, "once: the check failing on a new commit is sent", !!next && /CI failure/.test(finds().at(-1) ?? ""), { finds: finds() });
+      await until(() => !autofix.get(U42)?.pending, 15000);
+      // Too many in an hour.
+      const w = autofix.get(U42)!;
+      check(r, "limit: what it sends by itself is counted, 6 in an hour at most", (w.sentAt?.length ?? 0) >= 4 && new (autofix.constructor as any)().most === 6, w.sentAt?.length);
+      autofix.most = 6;
+      w.sentAt = Array.from({ length: 6 }, () => Date.now() - 60_000);
+      await post("as rev: One more, the seventh?");
+      await until(() => w.paused, 8000);
+      await c.sleep(1500);
+      check(r, "limit: then it pauses, keeps what waits and says so in the PR view", !autofix.isOn(U42) && /6 messages within an hour/.test(w.paused ?? "") && !!w.pending && !/the seventh/.test(await got()) && /within an hour/.test(q("[data-autofix-why]")?.textContent ?? ""), { paused: w.paused, why: q("[data-autofix-why]")?.textContent });
+      autofix.enable({ url: U42, number: 42, server: S, session: sid, block: w.block, dir: w.dir, conv: w.conv });
+      autofix.most = 1000;
+      const seventh = await until(async () => /SENT "AutoFix[^]*the seventh/.test(await got()), 15000);
+      check(r, "limit: turned on again, it goes on", !!seventh && autofix.isOn(U42), { log: autofix.get(U42)?.log.slice(-4) });
+    }
+    // Claude Code's real screen and status: background tasks don't hold AutoFix up, a running turn
+    // does, and so does an unsent draft in the input box (said in the PR view, no notice).
+    {
+      const nw = await rex.call<any>(S, "session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, options: {} } }, focus: false });
+      const bf: string = nw.block_ids?.[0];
+      const put = (data: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: bf, args: { data } });
+      const text = async () => (await screen(sid, bf)).replace(/\n/g, "");
+      await c.sleep(2000);
+      await put(`cls; node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Ready" s-ready bg\r`);
+      await until(() => prs.isClaude(S, sid, bf), 15000);
+      await until(async () => /1 shell/.test(await text()), 8000);
+      const w = autofix.get(U42)!;
+      const was = { block: w.block, picked: w.picked, conv: w.conv };
+      check(r, "bind: the conversation that created the PR is kept with it", w.conv === "s95" && !w.picked, { conv: w.conv, picked: w.picked });
+      await autofix.setBlock(U42, bf);
+      check(r, "bind: a pane picked by hand: the conversation in it", w.block === bf && !!w.picked && w.conv === "s-ready", w.conv);
+      const find = (name: string) => {
+        w.lastSent = 0;
+        w.pending = { head: `AutoFix for PR #42 ${name}`, parts: ["ready test"], what: [name], at: Date.now() };
+      };
+      const beforeToasts = toasts.length;
+      find("READY-BG");
+      const bg = await until(async () => /SENT "AutoFix for PR #42 READY-BG/.test(await text()) && !w.pending, 15000);
+      check(r, "ready: only background tasks left: sent, though its status says working", !!bg && status.get(S, sid, bf)?.state === "working", { s: (await text()).slice(-400), log: w.log.slice(-2), st: status.get(S, sid, bf) });
+      await put("\x05");
+      await c.sleep(500);
+      find("READY-TURN");
+      await c.sleep(5000);
+      check(r, "ready: a running turn: waits", !!w.pending && !/READY-TURN/.test(await text()), (await text()).slice(-300));
+      await put("\x01");
+      await c.sleep(300);
+      await put("\x06");
+      const said = await until(() => q("[data-autofix-draft]"), 12000);
+      await c.sleep(4000);
+      check(r, "ready: an unsent draft: not sent, said in the PR view", !!said && !!w.pending && !!w.draft && !/READY-TURN/.test(await text()) && /half a thought/.test(await text()), { said: said?.textContent, s: (await text()).slice(-300), log: w.log.slice(-2) });
+      check(r, "ready: said once in the log, no notice", w.log.filter((l) => /unsent draft/.test(l.text)).length === 1 && toasts.length === beforeToasts, { log: w.log.slice(-4), toasts: toasts.map((x) => x.text) });
+      check(r, "ready: Send by hand doesn't add to the draft either", !(await autofix.send(U42, true)) && !/READY-TURN/.test(await text()));
+      await put("\x02");
+      const later = await until(async () => /SENT "AutoFix for PR #42 READY-TURN/.test(await text()) && !w.pending, 15000);
+      check(r, "ready: goes once the box is empty", !!later && !w.pending && !w.draft && !q("[data-autofix-draft]"), { s: (await text()).slice(-300), log: w.log.slice(-2) });
+      w.block = was.block;
+      w.picked = was.picked;
+      w.conv = was.conv;
+      await put("\x03");
+      await rex.call(S, "session.close_window", { session_id: sid, window_id: nw.window_id ?? nw.window?.window_id }).catch(() => {});
+    }
+    // Two tabs with Claude Code in one folder, on one branch: AutoFix goes only to the conversation
+    // that created the PR, never to the one that only came across it (as happened), nor to the
+    // focused tab; when another conversation is in that pane, it pauses and sends nowhere.
+    {
+      const nw = await rex.call<any>(S, "session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, options: {} } }, focus: false });
+      const b2: string = nw.block_ids?.[0];
+      const put = (data: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: b, args: { data } });
+      const flat = async (bl: string) => (await screen(sid, bl)).replace(/\n/g, "");
+      const logs = () => autofix.get(U42)?.log.map((l) => l.text).join("|") ?? "";
+      await c.sleep(1500);
+      await rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: b2, args: { data: `cd $env:TEMP\\rex4w-test-pr\\withpr; node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Compare the speed" s60\r` } });
+      const both = await until(() => prs.isClaude(S, sid, b2), 15000);
+      check(r, "route: a second tab with Claude Code", !!both && !!b2 && b2 !== b, { b2 });
+      const whyOf = (bl: string) => prs.ofPane(S, sid, bl).find((p) => p.pr.url === U42)?.why;
+      const linked = await until(() => whyOf(b2) === "created" && prs.ofPane(S, sid, b2).find((p) => p.pr.url === U42)?.pr.state === "OPEN", 15000);
+      check(r, "route: the second tab's Claude has the PR linked and is on its branch too", !!linked, { b: whyOf(b), b2: whyOf(b2) });
+      const realAt = autofix.at;
+      const [c1, c2] = [await realAt(S, sid, b), await realAt(S, sid, b2)];
+      check(r, "route: each pane's conversation is known, and only one created the PR", c1?.id === "s95" && c1.created.join() === U42 && c2?.id === "s60" && !c2.created.length, { c1, c2 });
+      // By itself, looking from the tab that only has it linked.
+      const meWas = prs.me[S];
+      prs.me[S] = "octo";
+      setSetting("autofix.auto", true);
+      const aside = autofix.watches[U42];
+      delete autofix.watches[U42];
+      await autofix.autoOn(S, sid, [b2]);
+      await until(() => autofix.get(U42), 5000);
+      check(r, "route: by itself it goes to the one that created the PR, not the one it is linked in", autofix.get(U42)?.block === b && autofix.get(U42)?.conv === "s95", { to: autofix.get(U42)?.block, b, b2 });
+      delete autofix.watches[U42];
+      autofix.at = async (s, se, bl, m) => (bl === b ? null : realAt(s, se, bl, m));
+      await autofix.autoOn(S, sid, [b2]);
+      await c.sleep(1500);
+      check(r, "route: when the creator can't be told, it isn't turned on at all", !autofix.get(U42), autofix.get(U42)?.block);
+      autofix.at = realAt;
+      // From a version that kept no conversation: paused at the start, back on only to the creator.
+      const raw = localStorage.getItem("rex4w.autofix");
+      const old = { ...JSON.parse(JSON.stringify(aside)), block: b2, conv: undefined, off: false, paused: undefined, picked: undefined };
+      localStorage.setItem("rex4w.autofix", JSON.stringify({ [U42]: old }));
+      const started = (new (autofix.constructor as any)() as typeof autofix).watches[U42];
+      localStorage.setItem("rex4w.autofix", raw ?? "{}");
+      check(r, "route: one bound the old way is paused at the start", !!started.off && !!started.paused && !!started.rebind, started);
+      autofix.watches[U42] = started;
+      await autofix.autoOn(S, sid, [b2]);
+      await until(() => autofix.isOn(U42), 5000);
+      check(r, "route: and comes back by itself, to the creator", autofix.isOn(U42) && autofix.get(U42)?.block === b && autofix.get(U42)?.conv === "s95" && (autofix.get(U42)?.seen.length ?? 0) >= old.seen.length, { to: autofix.get(U42)?.block, conv: autofix.get(U42)?.conv });
+      setSetting("autofix.auto", false);
+      prs.me[S] = meWas;
+      // Two that created it (a copied conversation): the user picks.
+      autofix.at = async (s, se, bl, m) => ({ ...(await realAt(s, se, bl, m))!, created: [U42] });
+      autofix.disable(U42);
+      await tick();
+      click("[data-autofix-toggle]");
+      const picks = await until(() => (document.querySelectorAll("[data-autofix-pick]").length >= 2 ? document.querySelectorAll("[data-autofix-pick]") : null), 8000);
+      check(r, "route: two that created it: asks which, sends nowhere yet", !!picks && !autofix.isOn(U42), { picks: picks?.length, why: q("[data-autofix-why]")?.textContent, on: autofix.isOn(U42) });
+      autofix.at = realAt;
+      click("[data-autofix-toggle]");
+      await until(() => autofix.isOn(U42), 8000);
+      let w = autofix.get(U42)!;
+      check(r, "route: turned on by hand, it goes to the pane that created the PR", autofix.isOn(U42) && w.block === b && !w.picked && q("[data-autofix-to]")?.getAttribute("data-autofix-to") === b, { block: w?.block, b, b2, to: q("[data-autofix-to]")?.textContent });
+      autofix.stop();
+      await c.sleep(2500);
+      const find = (name: string) => {
+        w.pending = { head: `AutoFix for PR #42 ${name}`, parts: ["route test"], what: [name], at: Date.now() };
+        w.lastSent = 0;
+      };
+      const deliver = () => (autofix as any).deliver(w) as Promise<void>;
+      // The other tab is in front; a finding goes to the PR's pane only.
+      await rex.call(S, "session.focus_block", { session_id: sid, block_id: b2 }).catch(() => {});
+      find("ROUTE-ONE");
+      await autofix.send(U42, true);
+      const one = /SENT "AutoFix for PR #42 ROUTE-ONE/.test(await flat(b));
+      check(r, "route: with the other tab focused, only the PR's pane gets it", one && !w.pending && !/ROUTE-ONE/.test(await flat(b2)), { s: (await flat(b)).slice(-300), log: w.log.slice(-2) });
+      // The user was at that pane a moment ago: it waits, and says so; later it goes.
+      await rex.call(S, "session.focus_block", { session_id: sid, block_id: b }).catch(() => {});
+      autofix.away = 60_000;
+      touch(b);
+      find("AWAY");
+      await deliver();
+      await until(() => c.activeWindow()?.focused_block_id === b, 5000);
+      if (!q("[data-pr-view='42']")) prs.view = { server: S, session: sid, block: b, dir: w.dir, url: U42, blocks: [b] };
+      await until(() => q("[data-autofix-hold]"), 10000);
+      check(r, "away: not while the user is using that pane", !!w.pending && !/AWAY/.test(await flat(b)) && /using that pane/.test(q("[data-autofix-hold]")?.textContent ?? ""), { hold: w.hold, view: JSON.stringify(prs.view), at: c.activeWindow()?.focused_block_id, b, pend: q("[data-autofix-pending]")?.textContent });
+      forget(b);
+      autofix.at = async (s, se, bl, m) => ({ ...(await realAt(s, se, bl, m))!, typed: Date.now() - 5000 });
+      await deliver();
+      check(r, "away: nor when they just sent it something from elsewhere", !!w.pending && !/AWAY/.test(await flat(b)), w.hold);
+      autofix.at = realAt;
+      await deliver();
+      check(r, "away: goes once they left it alone", !w.pending && !w.hold && /SENT "AutoFix for PR #42 AWAY/.test(await flat(b)), { hold: w.hold, log: w.log.slice(-3) });
+      autofix.away = 0;
+      // Which conversation is there can't be told: waits.
+      find("UNSURE");
+      autofix.at = async () => null;
+      const unsure = await autofix.send(U42, true);
+      check(r, "route: when it can't be told which conversation is there, nothing is sent", !unsure && !!w.pending && autofix.isOn(U42) && !!w.hold && !/UNSURE/.test((await flat(b)) + (await flat(b2))), w.hold);
+      // Another conversation in that pane, even one that created the PR as well: paused, sent nowhere.
+      autofix.at = async () => ({ id: "another", created: [U42], typed: 0 });
+      const sent2 = await autofix.send(U42, true);
+      await c.sleep(1000);
+      check(r, "route: another conversation in the pane: it pauses and sends to no pane", !sent2 && !autofix.isOn(U42) && /Paused: another conversation/.test(logs()) && !/UNSURE/.test((await flat(b)) + (await flat(b2))), autofix.get(U42)?.log.slice(-2));
+      check(r, "quiet: the pause is a mark on the PR (why kept), not a notice", !!autofix.get(U42)?.paused && !toasts.some((x) => /AutoFix/.test(`${x.title ?? ""} ${x.text}`)), { paused: autofix.get(U42)?.paused, toasts: toasts.map((x) => x.text) });
+      autofix.at = realAt;
+      // Enter that never takes: the text stays in the box, it pauses and says so.
+      const again = () => {
+        autofix.enable({ url: U42, number: 42, server: S, session: sid, block: b, dir: w.dir, conv: "s95" });
+        autofix.stop();
+        w = autofix.get(U42)!;
+      };
+      const pane = { server: S, session: sid, block: b };
+      const boxNow = async () => (await promptOf(pane))?.text;
+      const sentOf = async (name: string) => (await flat(b)).split(`SENT "AutoFix for PR #42 ${name}`).length - 1;
+      again();
+      check(r, "enter: what waited at a pause is kept when turned on again", w.pending?.what.join() === "UNSURE", w.pending?.what);
+      await c.sleep(2500);
+      await put("\x0e");
+      find("LOST");
+      const lost = await autofix.send(U42, true);
+      await tick();
+      check(r, "enter: never takes: the text stays in the box, paused, said as written but not sent", !lost && /^\[Pasted text #\d+ \+\d+ lines\]$/.test((await boxNow()) ?? "") && !(await sentOf("LOST")) && !autofix.isOn(U42) && !!w.pending && /written in the input box of .*but not sent/.test(q("[data-autofix-why]")?.textContent ?? ""), { box: await boxNow(), why: q("[data-autofix-why]")?.textContent, s: (await flat(b)).slice(-300) });
+      check(r, "enter: pressed again several times before that", (await flat(b)).split("ENTER LOST").length > 4, (await flat(b)).split("ENTER LOST").length - 1);
+      // Enter works again: Send goes on with what is there, it isn't written twice.
+      await put("\x0e");
+      const went = await autofix.send(U42, true);
+      check(r, "enter: Send then presses Enter only, once sent it is on again", went && (await sentOf("LOST")) === 1 && (await flat(b)).split("PR #42 LOST").length === 3 && (await boxNow()) === "" && autofix.isOn(U42) && !w.pending && !w.put, { n: await sentOf("LOST"), log: w.log.slice(-3), box: await boxNow() });
+      autofix.stop();
+      // The user sent it themself: not again.
+      await put("\x0e");
+      find("BYHAND");
+      await autofix.send(U42, true);
+      await put("\x0e");
+      await put("\r");
+      await c.sleep(500);
+      again();
+      await autofix.send(U42, true);
+      await c.sleep(500);
+      check(r, "enter: sent by the user meanwhile: not a second time", (await sentOf("BYHAND")) === 1 && !w.pending && /taken as sent/.test(w.log.map((l) => l.text).join()), { n: await sentOf("BYHAND"), log: w.log.slice(-3) });
+      // A slow one: the paste shows up late and the first two Enters are lost. It goes by itself.
+      await put("\x0f");
+      find("SLOW");
+      const slow = await autofix.send(U42, true);
+      check(r, "enter: lost twice: pressed again until it takes, sent once", slow && (await sentOf("SLOW")) === 1 && (await boxNow()) === "" && autofix.isOn(U42), { n: await sentOf("SLOW"), log: w.log.slice(-2) });
+      // The user types behind it meanwhile: their words are left alone, and not sent.
+      find("MIXED");
+      const mixing = autofix.send(U42, true);
+      await until(async () => /Pasted text/.test((await boxNow()) ?? ""), 5000);
+      await put("mine");
+      await mixing;
+      check(r, "enter: what the user typed behind it stays, with it", /\]mine$/.test((await boxNow()) ?? "") && !(await sentOf("MIXED")) && !autofix.isOn(U42) && /not sent/.test(w.paused ?? ""), { box: await boxNow(), paused: w.paused });
+      await put("\x02");
+      await put("\x0f");
+      // Whole and exactly once, whatever it is, slow or not; only there, with the focus in another
+      // Claude Code where the user has begun to type.
+      await rex.call(S, "session.focus_block", { session_id: sid, block_id: b2 }).catch(() => {});
+      const put2 = (data: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: b2, args: { data } });
+      await put2("\x01");
+      await until(() => c.activeWindow()?.focused_block_id === b2, 5000);
+      await c.sleep(500);
+      const other = await screen(sid, b2);
+      const sum = (t: string) => `SUM ${t.length}:${[...t].reduce((h, x) => (Math.imul(h, 31) + x.codePointAt(0)!) | 0, 7).toString(36)};`;
+      const zh = (n: number) => Array.from({ length: n }, (_, i) => `${i + 1}. 检查失败：登录后没有跳转，请看第 ${i * 7} 行的日志（“用户名”为空时）。`).join("\n");
+      const texts: Record<string, string> = {
+        "one line": "Please rename the flag, and keep the old name working.",
+        "two lines": "First line\nand a second one, with `code` and \"quotes\"",
+        "Chinese, one line": "请把这个开关改个名字，旧名字也要能用。",
+        "Chinese, many lines": zh(40),
+        "long": Array.from({ length: 160 }, (_, i) => `line ${i} of a failed check's log: error[E0308] expected \`Foo\`, found \`Bar\``).join("\n"),
+        "very long Chinese": zh(500),
+        "a log with colors and an end of paste in it": "a \x1b[31mred\x1b[0m word\x1b[201~ and more\r\nnext",
+      };
+      const m1 = texts["one line"];
+      const seen: [string, boolean][] = [[m1, true], ["Please renamthe flag, and keep the old n\name working.", true], ["[Pasted text #3 +9\nlines]", true], [m1 + " ok", false], [m1 + "a", false], ["Please rena\ufffd the flag, and keep the old name working.", true], ["Please rena\ufffd the flag, and keep the old name working. ok", false], ["half a thought", false], ["", false], ["[Pasted text #3 +9 lines]and", false], ["[Pasted text #3 +9 lines][Pasted text #4]", false]];
+      check(r, "send: what is in the box is told from what the user typed", seen.every(([x, y]) => mine(x, m1) === y), seen.filter(([x, y]) => mine(x, m1) !== y));
+      const went2: Record<string, unknown> = {};
+      const sendAll = async (t: typeof pane, read: () => Promise<string>, how: string) => {
+        for (const [name, text] of Object.entries(texts)) {
+          const n = async () => (await read()).replace(/\n/g, "").split(sum(clean(text))).length;
+          const n0 = await n();
+          const box0 = await promptOf(t);
+          const res = await pasteAndEnter(t, text);
+          const ok = res === "sent" && (await until(async () => (await n()) > n0, 3000)) && (await n()) === n0 + 1;
+          went2[`${how}: ${name}`] = ok ? true : [res, n0, await n(), box0, (await read()).slice(-300), await promptOf(t).catch(String)];
+        }
+      };
+      await sendAll(pane, () => screen(sid, b), "quick");
+      await put("\x03");
+      await c.sleep(1000);
+      await put(`cls; node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Speed up the parser" s95\r`);
+      // The new one's box, not the old one's still on the screen.
+      await until(async () => !(await screen(sid, b)).includes("SUM ") && (await boxNow()) === "", 15000);
+      await put("\x0f");
+      await sendAll(pane, () => screen(sid, b), "slow");
+      await put("\x0f");
+      check(r, "send: one line, many lines, Chinese, long ones arrive whole, once, also when slow", Object.values(went2).every((x) => x === true), went2);
+      const ends = await Promise.all([0, 1, 2, 3, 4, 5].map((k) => tailText(S, sid, b, 15000 + k, "vt").then((t) => t.slice(-60), (e) => `${e}`)));
+      check(r, "read: the end of a pane full of Chinese, wherever the part begins", new Set(ends).size === 1 && /auto mode on/.test(ends[0]), ends);
+      check(r, "focus: nothing goes to the focused pane or what was begun there", (await screen(sid, b2)) === other && (await promptOf({ ...pane, block: b2 }))?.text === "half a thought" && c.activeWindow()?.focused_block_id === b2, { was: other.slice(-200), is: (await screen(sid, b2)).slice(-200) });
+      await put2("\x02");
+      // The same in a WSL shell (when this PC has one with node).
+      {
+        for (const k of Object.keys(went2)) delete went2[k];
+        const ww = await rex.call<any>(S, "session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, options: {} } }, focus: false });
+        const bw = { server: S, session: sid, block: ww.block_ids?.[0] as string };
+        const type = (data: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: bw.block, args: { data } });
+        await c.sleep(1500);
+        await type(`cls; $p = "/mnt/" + $env:TEMP.Substring(0,1).ToLower() + $env:TEMP.Substring(2).Replace("\\","/"); wsl.exe -e sh "$p/rex4w-test-pr/wsl.sh"\r`);
+        const up = await until(async () => (await promptOf(bw).catch(() => null))?.text === "", 20000);
+        r.wsl = up ? "tested" : `skipped: ${(await screen(sid, bw.block)).slice(-300)}`;
+        if (up) {
+          await sendAll(bw, () => screen(sid, bw.block), "quick");
+          await type("\x0f");
+          await sendAll(bw, () => screen(sid, bw.block), "slow");
+          check(r, "send: the same in a WSL shell", Object.values(went2).every((x) => x === true), { ...went2 });
+        }
+        await type("\x03");
+        await rex.call(S, "session.close_window", { session_id: sid, window_id: ww.window_id ?? ww.window?.window_id }).catch(() => {});
+      }
+      // Dismissed: what was there isn't asked about any more.
+      autofix.dismiss(U42);
+      // Two sends at once: one message.
+      again();
+      await c.sleep(2500);
+      find("TWICE");
+      await Promise.all([autofix.send(U42, true), autofix.send(U42, true), deliver()]);
+      check(r, "send: never twice at once", (await flat(b)).split(/SENT "AutoFix for PR #42 TWICE/).length === 2 && !/Couldn't send/.test(w.log.slice(-3).map((l) => l.text).join()), { log: w.log.slice(-3) });
+      autofix.start();
+      // Back as it was for the rest: on, to the first pane; the second tab closed.
+      await rex.call(S, "session.close_window", { session_id: sid, window_id: nw.window_id ?? nw.window?.window_id }).catch(() => {});
+      await rex.call(S, "session.focus_block", { session_id: sid, block_id: b }).catch(() => {});
+    }
+    // Nothing more is sent for the rest (the pane becomes a shell later; it must not get anything).
+    autofix.gap = 1e12;
+
+    // Sooner while checks run: PR 42 has a check still pending (lint), so it is looked at every 30 s, not 60.
+    await until(() => autofix.get(U42)?.running !== undefined, 10000);
+    check(r, "cadence: a PR with a running check is marked to be looked at sooner", autofix.get(U42)?.running === true, autofix.get(U42)?.running);
+    check(r, "cadence: 60 s, 30 s while checks run, 1 minute between messages", new (autofix.constructor as any)().every === 60_000 && new (autofix.constructor as any)().everyRunning === 30_000 && new (autofix.constructor as any)().gap === 60_000);
+    check(r, "cadence: the app's heartbeat comes (AutoFix keeps its pace when the window is minimized)", !!(await until(() => beats > 0, 12000)), beats);
+    unBeat();
+
+    // Setting autofix.auto: the user's own open PRs whose Claude Code pane is clear get AutoFix by themselves.
+    {
+      const U78 = "https://github.com/example/repo/pull/78", U77 = "https://github.com/example/repo/pull/77", U90 = "https://github.com/example/repo/pull/90";
+      const meWas = prs.me[S];
+      const saved42 = autofix.watches[U42];
+      const clear = () => [U42, U78, U77, U90].forEach((u) => delete autofix.watches[u]);
+      clear();
+      prs.me[S] = "octo";
+      await autofix.autoOn(S, sid, [b]);
+      check(r, "auto: off in settings, nothing is turned on", ![U42, U78].some((u) => autofix.get(u)));
+      setSetting("autofix.auto", true);
+      prs.me[S] = "someone-else";
+      await autofix.autoOn(S, sid, [b]);
+      check(r, "auto: others' PRs aren't turned on", ![U42, U78].some((u) => autofix.get(u)));
+      prs.me[S] = "octo";
+      await autofix.autoOn(S, sid, [b]);
+      await until(() => autofix.get(U42), 5000);
+      const [w78, w42] = [autofix.get(U78), autofix.get(U42)];
+      // The pane's Claude created 42 only.
+      check(r, "auto: own open PRs the pane's Claude created get AutoFix, to that pane", !w78 && !!w42 && !w42.off && w42.block === b, { w78: w78?.block, w42: w42?.block, b, rows: prs.ofPanes(S, sid, [b]).map((p) => `${p.pr.number}:${p.why}:${p.pr.state}:${p.pr.author}`) });
+      check(r, "auto: not a merged one, nor one only mentioned", !autofix.get(U77) && !autofix.get(U90));
+      autofix.disable(U42);
+      await autofix.autoOn(S, sid, [b]);
+      check(r, "auto: one the user turned off stays off", !autofix.isOn(U42));
+      check(r, "quiet: AutoFix never shows a notice (on by itself, findings, pause, pick)", !toasts.some((x) => /AutoFix/.test(`${x.title ?? ""} ${x.text}`)), toasts.map((x) => x.text));
+      setSetting("autofix.auto", false);
+      prs.me[S] = meWas;
+      clear();
+      if (saved42) autofix.watches[U42] = saved42;
+      (autofix as any).save();
+    }
 
     // The list's right-click menu, with Claude in the tab: unresolved review comments to Claude (pasted, no Enter).
     const labels = await menuLabels("42");
@@ -709,7 +1103,6 @@ export async function autotestPRWsl(name: string, out: Out, c: Ctx) {
  * only, like pr-wsl), left on screen step by step in dark and light for a PrintWindow capture: each
  * step prints `{"name":"pr-shot-step","shot":…}` and waits while the script captures the window. */
 export async function autotestPRShot(name: string, out: Out, c: Ctx) {
-  const { invoke } = await import("@tauri-apps/api/core");
   const { getCurrentWindow, LogicalSize } = await import("@tauri-apps/api/window");
   const { setSetting } = await import("./settings.svelte");
   const only = name.split(":")[1] ?? "";

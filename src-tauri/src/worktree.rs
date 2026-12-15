@@ -64,19 +64,22 @@ async fn worktrees(r: &Runner, dir: &str) -> CmdResult<Vec<(String, String, Stri
 }
 
 /// origin's default branch as a remote ref (`origin/main`), if there is an origin.
+/// Each git call is a process (through wsl.exe or ssh on WSL and ssh servers, 0.1–0.4 s), so
+/// the questions are asked at once.
 async fn origin_default(r: &Runner, dir: &str) -> Option<String> {
-    git_ok(r, dir, &["remote", "get-url", "origin"]).await.ok()?;
-    if let Ok(h) = git_ok(r, dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).await {
-        if !h.is_empty() {
-            return Some(h);
-        }
+    let (url, head, main, master) = tokio::join!(
+        git_ok(r, dir, &["remote", "get-url", "origin"]),
+        git_ok(r, dir, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]),
+        git_ok(r, dir, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/main"]),
+        git_ok(r, dir, &["rev-parse", "--verify", "--quiet", "refs/remotes/origin/master"]),
+    );
+    url.ok()?;
+    match head {
+        Ok(h) if !h.is_empty() => Some(h),
+        _ if main.is_ok() => Some("origin/main".into()),
+        _ if master.is_ok() => Some("origin/master".into()),
+        _ => None,
     }
-    for b in ["origin/main", "origin/master"] {
-        if git_ok(r, dir, &["rev-parse", "--verify", "--quiet", &format!("refs/remotes/{b}")]).await.is_ok() {
-            return Some(b.to_string());
-        }
-    }
-    None
 }
 
 fn join(root: &str, name: &str) -> String {
@@ -87,19 +90,64 @@ fn join(root: &str, name: &str) -> String {
 #[tauri::command]
 pub async fn rex_worktree_info(state: State<'_, AppState>, server: String, path: String) -> CmdResult<Value> {
     let (fs, r, dir) = git::target(&state, &server, &path).await?;
-    let Ok(wts) = worktrees(&r, &dir).await else { return Ok(json!({"repo": false})) };
-    let Some((root, _, _)) = wts.first().cloned() else { return Ok(json!({"repo": false})) };
-    let branch = git_ok(&r, &dir, &["branch", "--show-current"]).await.unwrap_or_default();
-    let branches: Vec<String> = git_ok(&r, &dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]).await.unwrap_or_default().lines().map(str::to_string).collect();
-    let folders: Vec<String> = wts.iter().filter_map(|(p, _, _)| p.replace('\\', "/").rsplit_once("/.claude/worktrees/").map(|(_, n)| n.to_string())).collect();
-    let origin = origin_default(&r, &dir).await;
+    let Some(i) = gather(&r, &dir).await else { return Ok(json!({"repo": false})) };
+    let Info { root, branch, origin, name } = i;
     Ok(json!({
         "repo": true,
         "root": git::shown(&r, &fs, &root),
         "branch": branch,
         "origin": origin,
-        "name": next_name(&branches, &folders),
+        "name": name,
     }))
+}
+
+struct Info {
+    root: String,
+    branch: String,
+    origin: Option<String>,
+    name: String,
+}
+
+/// The repository's worktrees, branches and origin, asked at once. None: not a repository.
+async fn gather(r: &Runner, dir: &str) -> Option<Info> {
+    let (wts, branch, refs, origin) = tokio::join!(
+        worktrees(r, dir),
+        git_ok(r, dir, &["branch", "--show-current"]),
+        git_ok(r, dir, &["for-each-ref", "--format=%(refname:short)", "refs/heads/"]),
+        origin_default(r, dir),
+    );
+    let wts = wts.ok()?;
+    let (root, _, _) = wts.first().cloned()?;
+    let branches: Vec<String> = refs.unwrap_or_default().lines().map(str::to_string).collect();
+    let folders: Vec<String> = wts.iter().filter_map(|(p, _, _)| p.replace('\\', "/").rsplit_once("/.claude/worktrees/").map(|(_, n)| n.to_string())).collect();
+    Some(Info { root, branch: branch.unwrap_or_default(), origin, name: next_name(&branches, &folders) })
+}
+
+/// The + menu's New worktree: no questions. `<root>/.claude/worktrees/task-N` on branch task-N
+/// from origin's default branch (fetched first, for at most 8 s) or HEAD. `{repo: false}` for a
+/// folder that isn't a repository, else what `rex_worktree_add` gives and `name`.
+#[tauri::command]
+pub async fn rex_worktree_quick(state: State<'_, AppState>, server: String, path: String) -> CmdResult<Value> {
+    let (fs, r, dir) = git::target(&state, &server, &path).await?;
+    let Some(Info { root, origin, name, .. }) = gather(&r, &dir).await else { return Ok(json!({"repo": false})) };
+    let target = join(&root, &name);
+    let mut note = None;
+    let start = match origin {
+        Some(od) => {
+            let short = od.trim_start_matches("origin/").to_string();
+            let args = ["fetch", "--quiet", "--no-tags", "origin", short.as_str()];
+            let fetch = git_ok(&r, &dir, &args);
+            match tokio::time::timeout(std::time::Duration::from_secs(8), fetch).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(e)) => note = Some(format!("Couldn't fetch origin ({e}); started from the last fetched {od}")),
+                Err(_) => note = Some(format!("Fetching origin took too long; started from the last fetched {od}")),
+            }
+            od
+        }
+        None => "HEAD".to_string(),
+    };
+    git_ok(&r, &dir, &["worktree", "add", "--no-track", "-b", &name, &target, &start]).await.map_err(|e| format!("git worktree add: {e}"))?;
+    Ok(json!({"repo": true, "path": git::shown(&r, &fs, &target), "branch": name, "name": name, "base": start, "note": note}))
 }
 
 /// Make `<root>/.claude/worktrees/<name>` on a new branch from origin's default branch
@@ -113,13 +161,20 @@ pub async fn rex_worktree_add(state: State<'_, AppState>, server: String, path: 
         return Err(format!("“{name}” can't be a folder name: use letters, digits, . _ -"));
     }
     let (fs, r, dir) = git::target(&state, &server, &path).await?;
-    if git_ok(&r, &dir, &["check-ref-format", "--branch", &branch]).await.is_err() {
+    let exists_ref = format!("refs/heads/{branch}");
+    let (a1, a2) = (["check-ref-format", "--branch", branch.as_str()], ["rev-parse", "--verify", "--quiet", exists_ref.as_str()]);
+    let (valid, exists, wts) = tokio::join!(
+        git_ok(&r, &dir, &a1),
+        git_ok(&r, &dir, &a2),
+        worktrees(&r, &dir),
+    );
+    if valid.is_err() {
         return Err(format!("“{branch}” isn't a valid branch name"));
     }
-    if git_ok(&r, &dir, &["rev-parse", "--verify", "--quiet", &format!("refs/heads/{branch}")]).await.is_ok() {
+    if exists.is_ok() {
         return Err(format!("A branch named “{branch}” already exists: pick another name"));
     }
-    let wts = worktrees(&r, &dir).await?;
+    let wts = wts?;
     let root = wts.first().map(|w| w.0.clone()).ok_or("not a git repository")?;
     let target = join(&root, &name);
     if wts.iter().any(|w| w.0.replace('\\', "/").eq_ignore_ascii_case(&target)) {

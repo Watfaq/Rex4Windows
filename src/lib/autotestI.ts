@@ -1,12 +1,11 @@
 // Self-test i-all (scripts/run-p.ps1 -Scenario i-all): the agent inbox and its
 // replies, search over every terminal, jump by name, the password-prompt guard
-// (broadcast and paste), saving output as HTML, and focus coming back after the
+// (paste), saving output as HTML, and focus coming back after the
 // window or a dialog had it. Only sessions it makes on the throwaway test
 // server; never the user's.
 import { tick } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
 import { rex, SHELL, type View, type Win } from "./rex";
-import { broadcast, broadcastAll, mirrorInput, stopBroadcast } from "./broadcast.svelte";
 import { fileRead } from "./g/files";
 import { settings } from "./settings.svelte";
 import type TerminalPane from "./TerminalPane.svelte";
@@ -180,25 +179,6 @@ export async function autotestI(name: string, out: Out, c: Ctx) {
       return ids.find((x) => x !== b1);
     }, 8000);
     await until(() => c.panes()[b1] && b1b && c.panes()[b1b], 8000);
-    broadcastAll(S, sid1, [b1, b1b!]);
-    W().__rexInputMode = { [b1]: { echo: false, canonical: true, signals: true } };
-    const before = broadcast.mirrored;
-    mirrorInput(S, sid1, b1, { paste: "hunter2" });
-    await until(() => broadcast.paused === b1, 3000);
-    check(r, "password: broadcast held back", broadcast.paused === b1 && broadcast.mirrored === before && broadcast.held >= 1, { paused: broadcast.paused, m: broadcast.mirrored, before, held: broadcast.held });
-    await tick();
-    check(r, "password: the pane says so", !!(await until(() => document.querySelector("[data-secret-paused]"), 2000)));
-    await (await until(() => c.panes()[b1], 3000))!.pasteClipboard("secret-one");
-    await tick();
-    check(r, "password: paste while broadcasting asks first", !!document.querySelector('.paste-warn.secret'));
-    document.querySelector<HTMLButtonElement>(".paste-warn.secret .pw-btn:not(.accent)")?.click();
-    await tick();
-    check(r, "password: Cancel sends nothing", !document.querySelector(".paste-warn") && broadcast.mirrored === before);
-    W().__rexInputMode = { [b1]: { echo: true, canonical: true, signals: true } };
-    mirrorInput(S, sid1, b1, { paste: "a" });
-    await until(() => broadcast.mirrored > before, 3000);
-    check(r, "password: after the prompt it goes out again", broadcast.mirrored > before && broadcast.paused === null, { m: broadcast.mirrored, p: broadcast.paused });
-    stopBroadcast();
     W().__rexInputMode = { [b1]: { echo: false, canonical: true, signals: true } };
     await (await until(() => c.panes()[b1], 3000))!.pasteClipboard("pw\nrm -rf x");
     await tick();
@@ -265,7 +245,6 @@ export async function autotestI(name: string, out: Out, c: Ctx) {
     r.error = `${e}`;
   } finally {
     c.close();
-    stopBroadcast();
     delete W().__rexInputMode;
     for (const s of made) await rex.call(S, "session.destroy", { session_id: s }).catch(() => {});
     const checks = Object.values(r.checks ?? {});

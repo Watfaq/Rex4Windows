@@ -78,6 +78,10 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     await c.openProject(S, path("p-alpha"));
     const first = c.current()?.session_id;
     row("p-alpha")!.querySelector<HTMLElement>("[data-new-session]")!.click();
+    {
+      const nm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New session"]'), 5000);
+      [...(nm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Main checkout · Terminal")?.click();
+    }
     await until(() => label(c) === "p-alpha-2", 10000);
     check(r, "new session in the project", label(c) === "p-alpha-2" && c.current()?.session_id !== first, label(c));
     await tick();
@@ -155,6 +159,12 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     const newTabRow = srow2().querySelector<HTMLElement>("[data-new-tab-row]");
     check(r, "New tab row under the session's tabs", !!newTabRow);
     newTabRow?.click();
+    {
+      const tm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New tab"]'), 5000);
+      const items = [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].map((x) => x.textContent?.trim());
+      check(r, "New tab row: the menu, current folder with Terminal or Claude (no worktree outside a repository)", items.join("|") === "Current folder · Terminal|Current folder · Claude", items);
+      [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Current folder · Terminal")?.click();
+    }
     await until(() => (c.view()?.windows?.length ?? 0) === nTabs + 1, 8000);
     check(r, "…which adds a tab to that session", (c.view()?.windows?.length ?? 0) === nTabs + 1 && c.current()?.session_id === sid2, c.view()?.windows?.length);
     // Move to session (the tab row's menu): the tab goes, running, to the other session on the server.
@@ -227,6 +237,8 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     check(r, "+ shown on the open project", vis(row("p-alpha")?.querySelector("[data-new-session]")));
     check(r, "no second New session control in the list", !row("p-alpha")?.querySelector("[data-new-session-row]"));
     row("p-alpha")?.querySelector<HTMLElement>("[data-new-session]")?.click();
+    const nm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New session"]'), 5000);
+    [...(nm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Main checkout · Terminal")?.click();
     await until(() => label(c) === "p-alpha-3", 10000);
     check(r, "…which makes one", label(c) === "p-alpha-3", label(c));
 

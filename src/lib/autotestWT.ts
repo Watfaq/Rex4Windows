@@ -18,6 +18,7 @@ export type CtxWT = {
   refreshSessions: (server: string) => Promise<void>;
   current: () => { server: string; session_id: string } | null;
   sessions: () => Record<string, Session[]>;
+  timings: () => Record<string, number>;
 };
 
 async function until<T>(f: () => T | Promise<T>, ms = 15000, step = 150): Promise<T | undefined> {
@@ -47,20 +48,36 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
   const sid0 = await c.openProject(S, path);
   check(r, `${tag}: main session opened`, !!sid0);
   const plus = () => row(name)?.querySelector<HTMLElement>("[data-new-session]");
-  // "+": the dialog, with a name and origin's default branch.
-  plus()?.click();
-  const dlg = await until(() => q("[data-wt-dialog]"), 10000);
+  /** "+", then a choice in its menu. */
+  const plusPick = async (label: string) => {
+    plus()?.click();
+    const m = await until(() => q('[role=menu][aria-label="New session"]'), 5000);
+    [...(m?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim().startsWith(label))?.click();
+  };
+  /** The project's menu > New session in a worktree…: the dialog. */
+  const dialogPick = async () => {
+    row(name)?.querySelector<HTMLElement>("button.prow")?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const m = await until(() => q('[role=menu][aria-label="Project"]'), 5000);
+    [...(m?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim().startsWith("New session in a worktree"))?.click();
+  };
+  // Project menu > New session in a worktree…: the dialog, with a name and origin's default branch.
+  const d0 = performance.now();
+  await dialogPick();
+  const dlg = await until(() => q("[data-wt-dialog]"), 10000, 20);
+  const dialogMs = Math.round(performance.now() - d0);
   check(r, `${tag}: + asks for a worktree`, !!dlg);
   const nameIn = q<HTMLInputElement>("[data-wt-name]");
   check(r, `${tag}: name suggested`, nameIn?.value === "task-1", nameIn?.value);
   check(r, `${tag}: branch follows the name`, q<HTMLInputElement>("[data-wt-branch]")?.value === "task-1");
   check(r, `${tag}: can start from origin/main`, !!dlg?.textContent?.includes("origin/main"), dlg?.textContent);
+  const c0 = performance.now();
   q("[data-wt-create]")?.click();
   const wtSid = await until(() => {
     const s = c.current();
     return s && s.session_id !== sid0 && worktreeOf(S, s.session_id) ? s.session_id : undefined;
   }, 30000);
   const wt = wtSid ? worktreeOf(S, wtSid)?.wt : undefined;
+  (r.dialogTimings ??= {})[tag] = { dialogMs, createMs: Math.round(performance.now() - c0) };
   check(r, `${tag}: a session in the worktree`, !!wt && /[\\/]\.claude[\\/]worktrees[\\/]task-1$/.test(wt.path) && wt.branch === "task-1", { wt, err: q("[data-wt-error]")?.textContent });
   const label = (c.sessions()[S] ?? []).find((s) => s.session_id === wtSid)?.label;
   check(r, `${tag}: named after the worktree`, label === `${name}-task-1`, label);
@@ -76,7 +93,7 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
     check(r, `${tag}: session row shows the branch`, !!chip);
   }
   // A branch that exists: said in the dialog, nothing made.
-  plus()?.click();
+  await dialogPick();
   await until(() => q("[data-wt-dialog]"), 8000);
   check(r, `${tag}: next name`, q<HTMLInputElement>("[data-wt-name]")?.value === "task-2", q<HTMLInputElement>("[data-wt-name]")?.value);
   setInput(q("[data-wt-branch]"), "task-1");
@@ -105,6 +122,45 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
   await until(() => (c.sessions()[S] ?? []).length > nBefore, 10000);
   const mainSid = c.current()?.session_id;
   check(r, `${tag}: Shift+click makes a session in the main checkout`, !q("[data-wt-dialog]") && !!mainSid && !worktreeOf(S, mainSid) && mainSid !== sid0, { mainSid });
+
+  // + > New worktree · Terminal: no questions, a row at once, git in the background.
+  const t0 = performance.now();
+  await plusPick("New worktree · Terminal");
+  const shown = await until(() => q("[data-new-pending]"), 2000, 20);
+  const shownMs = Math.round(performance.now() - t0);
+  check(r, `${tag}: + > New worktree shows a row at once`, !!shown && shownMs < 500, shownMs);
+  check(r, `${tag}: …and asks nothing`, !q("[data-wt-dialog]"));
+  const qSid = await until(() => {
+    const s = c.current();
+    return s && worktreeOf(S, s.session_id)?.wt.name === "task-3" ? s.session_id : undefined;
+  }, 30000);
+  const qWt = qSid ? worktreeOf(S, qSid)?.wt : undefined;
+  check(r, `${tag}: …a session in worktree task-3 on branch task-3`, qWt?.branch === "task-3" && /[\\/]\.claude[\\/]worktrees[\\/]task-3$/.test(qWt.path), qWt);
+  await until(() => !q("[data-new-pending]"), 5000);
+  check(r, `${tag}: …the row goes when it's there`, !q("[data-new-pending]"));
+  (r.timings ??= {})[tag] = { ...c.timings(), shownMs };
+
+  // New tab (Ctrl+Shift+N) in the worktree session: its menu offers a new worktree, made in the background, opened as a tab.
+  if (qSid && qWt) {
+    const wins = async () => ((await rex.call<any>(S, "session.view", { session_id: qSid }).catch(() => null))?.windows ?? []).length as number;
+    const n0 = await wins();
+    // The pane reports no folder yet in a test: the project's (the worktree) is used.
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+    document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", code: "ControlLeft", bubbles: true }));
+    const tm = await until(() => q('[role=menu][aria-label="New tab"]'), 5000);
+    await until(() => (tm?.querySelectorAll("[role=menuitem]").length ?? 0) === 4, 3000);
+    const items = [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+    check(r, `${tag}: new-tab menu in a repository offers a new worktree`, items.map((x) => x.textContent?.trim()).join("|") === "Current folder · Terminal|Current folder · Claude|New worktree · Terminal|New worktree · Claude", { items: items.map((x) => x.textContent?.trim()), at: (window as any).__rexNewTabDir });
+    items[2]?.click();
+    const pend = await until(() => q("[data-tab-pending]"), 2000, 20);
+    check(r, `${tag}: …shown while it is made`, !!pend);
+    await until(async () => (await wins()) === n0 + 1, 30000);
+    const p4 = qWt.path.replace(/task-3$/, "task-4");
+    const st = await invoke<{ exists: boolean }>("rex_worktree_state", { server: S, path: p4, branch: "task-4" }).catch(() => ({ exists: false }));
+    check(r, `${tag}: …a tab in worktree task-4 in the same session`, (await wins()) === n0 + 1 && st.exists && c.current()?.session_id === qSid, { n: await wins(), st });
+    check(r, `${tag}: …and the choice is remembered`, settings["tabs.newKind"] === "worktree:terminal");
+    setSetting("tabs.newKind", "here:terminal");
+  }
 
   // Ending a clean worktree session: offered, and removed with its branch.
   if (wtSid && wt) {
@@ -147,13 +203,20 @@ export async function autotestWT(name: string, out: Out, c: CtxWT) {
     const w = scan.repos.find((x) => x.name === "wt-wsl" && x.distro);
     r.wslRan = !!w;
     if (w) await one(r, "WSL", w.path, c);
-    // The setting off: + is the main checkout again.
+    // + > Main checkout: no dialog, a session in the main checkout.
     setSetting("projects.worktree", false);
     if (local) {
       const n = (c.sessions()[S] ?? []).length;
       row("wt-local")?.querySelector<HTMLElement>("[data-new-session]")?.click();
+      const m = await until(() => q('[role=menu][aria-label="New session"]'), 5000);
+      const items = [...(m?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
+      check(r, "+ menu: worktree or main checkout, Terminal or Claude", items.map((x) => x.textContent?.trim()).join("|") === "New worktree · Terminal|New worktree · Claude|Main checkout · Terminal|Main checkout · Claude", items.map((x) => x.textContent?.trim()));
+      check(r, "+ menu: the last choice has the focus", document.activeElement === items[0]);
+      items[2]?.click();
       await until(() => (c.sessions()[S] ?? []).length > n, 10000);
-      check(r, "setting off: + makes a session in the main checkout", !q("[data-wt-dialog]") && !worktreeOf(S, c.current()?.session_id ?? ""));
+      check(r, "+ menu > Main checkout: a session in the main checkout", !q("[data-wt-dialog]") && !worktreeOf(S, c.current()?.session_id ?? ""));
+      check(r, "+ menu remembers the choice", settings["projects.newKind"] === "main:terminal");
+      setSetting("projects.newKind", "worktree:terminal");
     }
     r.registry = projects.list.map((p) => ({ name: p.name, wts: p.hosts.flatMap((h) => h.worktrees ?? []).length }));
   } catch (e) {
