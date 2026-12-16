@@ -29,7 +29,7 @@ export function osKind(o: { platform?: string; os?: string; distro?: string | nu
 
 const PROGS: [RegExp, Kind][] = [
   [/^claude$|claude-code|@anthropic-ai[\\/]claude/i, { brand: "claude", title: "Claude Code" }],
-  [/^codex$|@openai[\\/]codex/i, { glyph: "prog-codex", title: "Codex" }],
+  [/^codex$|@openai[\\/]codex/i, { brand: "codex", title: "Codex" }],
   [/^gemini$|@google[\\/]gemini-cli/i, { brand: "gemini", title: "Gemini CLI" }],
   [/^copilot$|@github[\\/]copilot/i, { brand: "copilot", title: "GitHub Copilot" }],
   [/^cursor(-agent)?$/i, { brand: "cursor", title: "Cursor" }],
@@ -72,7 +72,7 @@ export function progKind(name: string | undefined, app?: string, extra = ""): Ki
     for (const [re, k] of PROGS) if (re.test(s.trim())) return k;
   }
   if (app && /claude/i.test(app)) return { brand: "claude", title: "Claude Code" };
-  if (app && /codex/i.test(app)) return { glyph: "prog-codex", title: "Codex" };
+  if (app && /codex/i.test(app)) return { brand: "codex", title: "Codex" };
   if (app && /gemini/i.test(app)) return { brand: "gemini", title: "Gemini CLI" };
   return TERMINAL;
 }

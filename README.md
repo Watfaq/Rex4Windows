@@ -26,6 +26,10 @@ terminals you leave running on a server are one click away from a Windows deskto
 
 ## Features
 
+- **Claude Code and OpenAI Codex CLI, side by side.** Start either from the + menus, see both work,
+  wait or finish on their tabs, message them together, hand PR findings back to the conversation
+  that opened the PR, compare their plan limits and estimated cost, and get the same conversation
+  back after a restart.
 - **Tabs in the title bar, splits, zoom.** Rename tabs and panes by double-clicking, drag panes
   between tabs and sessions, Ctrl+Tab through recent places. Move a tab to another session on the
   same server, programs still running: drag it onto the session in the sidebar or use its menu.
@@ -37,11 +41,12 @@ terminals you leave running on a server are one click away from a Windows deskto
   running WSL distros, or on an SSH server), or any folder. New tabs and splits start in the
   project; a project can keep its own layout and live on several hosts. Sessions already working
   in a project's folder show under it; everything else is under "Other".
-- **A worktree per session.** + on a git project, or on the tab strip, offers a new worktree with a
-  terminal or Claude Code in it: `.claude/worktrees/<name>` on a new branch (from origin's default branch, fetched first, or
+- **A worktree per session.** + on a git project, or on the tab strip, asks where (a new worktree or
+  the folder as it is) and starts a terminal, Claude Code or Codex there. A worktree is
+  `.claude/worktrees/<name>` on a new branch (from origin's default branch, fetched first, or
   HEAD), on This PC, in WSL or over SSH, so a new session can switch branches while the main
   checkout has changes. Ending it offers to remove worktree and branch only when nothing would be
-  lost. The same menu offers the main checkout.
+  lost. Repositories with Git LFS work too.
 - **WSL without the friction.** WSL repos open as WSL shells in that folder; type `/home/you/x`
   and it opens in your default distro, `/mnt/c/x` is `C:\x` (and `C:\x` is `/mnt/c/x` on a WSL
   server). WSL tabs get your SSH agent, and pasted screenshots arrive as paths WSL can read.
@@ -54,10 +59,10 @@ terminals you leave running on a server are one click away from a Windows deskto
 - **Tabs agents open** (`rex run` from a pane) fold into an "Agent tabs" row in the sidebar and a
   chip on the tab strip, opening in place, so they don't bury your own.
 - **Pull requests.** The side panel lists the PRs of the tab's panes (the branch's PR, and those
-  the Claude Code conversation in it worked on or mentions), with checks, reviews and a large
+  the Claude Code or Codex conversation in it worked on or mentions), with checks, reviews and a large
   view: description, conversation, files as a tree with GitHub-style diffs; review, comment,
   merge, check out. **AutoFix** hands failed checks and new review comments on your own PRs to the
-  Claude Code conversation that created the PR, once it is idle (on by default; a setting).
+  Claude Code or Codex conversation that created the PR, once it is idle (on by default; a setting).
 - **Files and changes.** Preview files (code highlighted, Markdown rendered, images) and edit them
   in place (Ctrl+S); the Changes page shows the git status of each repository the tab works in,
   with a diff per file.
@@ -65,28 +70,32 @@ terminals you leave running on a server are one click away from a Windows deskto
   Ctrl+Shift+J jumps to a session, tab or pane by name.
 - **Tab names that mean something.** A tab you haven't named shows the title its program sets,
   such as Claude Code's task summary (also from WSL), or "program — folder".
-- **Back after a reboot.** Every session's tabs, splits, folders and Claude Code conversations
-  are noted; when the Rex server restarts (a reboot, an update) the tabs it lost come back by
-  themselves, shells in the same folders and Claude Code with `claude --resume`, with Undo.
-- **Usage at a glance.** CPU and memory per server and per pane, and Claude Code token use and
-  estimated cost with its 5-hour and weekly reset windows, read from Claude Code's own transcripts
-  on each host (no credentials, no Anthropic API calls).
+- **Back after a reboot.** Every session's tabs, splits, folders and Claude Code and Codex
+  conversations are noted; when the Rex server restarts (a reboot, an update) the tabs it lost come back by
+  themselves, shells in the same folders and the agents with `claude --resume` or `codex resume`, with Undo.
+- **Usage at a glance.** CPU and memory per server and per pane, and token use,
+  estimated cost (at API list prices) and plan limits with their reset times for Claude Code and
+  Codex, read from their own session files on each host (no credentials, no API calls).
 - **Your SSH keys everywhere.** Terminals use this PC's SSH agent (1Password, Windows OpenSSH), on
   This PC, inside WSL tabs (a socket in the distro) and, forwarded per session, on SSH servers,
   so `git push` just works. Splitting a WSL pane opens the same distro. The WSL agent socket and
   the forwards come back by themselves after a restart or a dropped connection, also when a hard
   reset left a dead forward behind on the server.
 - **Icons that tell you where you are**: the OS of each server, and the program or coding agent
-  in each session, tab and pane.
+  in each tab and pane.
 - **Undo close.** Ctrl+Shift+T brings back a closed pane, tab or session for about a minute.
 - **Keys and mouse.** Every shortcut is rebindable (hold Ctrl+Shift to see them); middle-click
   closes a tab (on the tab strip or in the sidebar), right-click gives a menu everywhere, the
   mouse's back/forward buttons walk your focus history, and an optional key bar sends Enter, Esc,
   Tab, arrows, 1/2/3 and Ctrl+C to the pane with a click. The window keeps its size, position
   and panel widths.
-- **Broadcast a message** to the Claude Codes (or terminals) of this session, a server or every
+- **Broadcast a message** to the Claude Codes and Codexes (or terminals) of this session, a server or every
   server, each once it is idle; **command palette** (Ctrl+Shift+P) with your Rex actions
   and key bindings, **scrollback search** and **export** (text, ANSI or HTML).
+- **`rex open` on a server opens here.** Web links open in this PC's browser; images, Markdown and
+  text files show in a preview; other files are downloaded and opened with their default app.
+- **Your size again after a phone.** When another client has used a session, its terminals go back
+  to this window's size once it leaves, or when you click or type here.
 - **Files and ports.** Browse a remote pane's folder, upload by dropping files, download with a
   click; see the ports a session listens on and open or forward them.
 - **Workspace templates**, **Program Resume** rules, a **server panel** (status, forwards, hosts,

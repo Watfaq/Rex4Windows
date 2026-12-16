@@ -1,19 +1,20 @@
 <script lang="ts">
   // An OS or program icon (kinds.ts): monochrome in the text color, and the
   // brand's own color only while its row is hovered or selected (a parent with
-  // .active, .selected, .focused, [aria-selected=true] or :hover). Claude is always
-  // in its orange, also where an active tab's accent color would turn it blue.
+  // .active, .selected, .focused, [aria-selected=true] or :hover). Claude and
+  // Codex always have their own color, also where an active tab's accent color would turn them blue:
+  // Claude its orange, Codex black or white with the theme, as OpenAI's own mark is.
   import Icon from "./Icon.svelte";
   import { brands } from "./brands";
   import { brandTint, type Kind } from "./kinds";
 
   let { kind, size = 16, class: cls = "" }: { kind: Kind; size?: number; class?: string } = $props();
   const b = $derived(kind.brand ? brands[kind.brand] : undefined);
-  const tint = $derived(b ? brandTint(b.hex) : null);
+  const tint = $derived(kind.brand === "codex" ? "var(--meter-codex)" : b ? brandTint(b.hex) : null);
 </script>
 
 {#if b}
-  <svg class="ki {cls}" class:tint={!!tint} class:always={kind.brand === "claude"} style={tint ? `--brand:${tint}` : ""} width={size} height={size} viewBox="-2 -2 28 28" fill="currentColor" role="img" aria-label={kind.title} data-kind={kind.brand}>
+  <svg class="ki {cls}" class:tint={!!tint} class:always={kind.brand === "claude" || kind.brand === "codex"} style={tint ? `--brand:${tint}` : ""} width={size} height={size} viewBox="-2 -2 28 28" fill="currentColor" role="img" aria-label={kind.title} data-kind={kind.brand}>
     <title>{kind.title}</title>
     <path d={b.path} />
   </svg>

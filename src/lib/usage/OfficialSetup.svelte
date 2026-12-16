@@ -1,5 +1,5 @@
 <script lang="ts">
-  // Settings → Claude usage: every machine whose Claude Code could hand over the account's official
+  // Settings → Claude and Codex usage: every machine whose Claude Code could hand over the account's official
   // use (this PC, its running WSL distros, connected ssh servers), and whether it does. Only a click
   // puts the status line in or takes it out (usage/statusline.rs); a new machine is only listed.
   import { onMount } from "svelte";
@@ -7,7 +7,10 @@
   import Button from "../ui/Button.svelte";
   import Icon from "../ui/Icon.svelte";
   import { rex } from "../rex";
+  import KindIcon from "../ui/KindIcon.svelte";
   import { claude, placeName } from "./claude.svelte";
+  import { codex, planName } from "./codex.svelte";
+  import { ago } from "./format";
 
   type State = { state: "absent" | "none" | "theirs" | "installed" | "wrapped" | "unreadable"; outdated: boolean; file: string };
   type Row = { id: string; name: string; s?: State; error?: string; busy?: boolean };
@@ -49,6 +52,14 @@
     r.busy = false;
     claude.kick();
   }
+  /** Codex needs nothing set up: where it was used, and the newest reading. */
+  const placeLabel = (id: string) => rows.find((r) => r.id === id)?.name ?? placeName(id) ?? id;
+  const cx = $derived(codex.newest);
+  const codexText = $derived(
+    cx
+      ? `${planName(cx.r.plan)} · read from its session files on ${codex.used.map(placeLabel).join(", ") || placeLabel(cx.server)} · updated ${ago(claude.now - cx.r.at)}`
+      : "Nothing to set up: read from its session files. None of the last 8 days on these machines",
+  );
   onMount(() => void list());
 </script>
 
@@ -68,6 +79,13 @@
       {/if}
     </div>
   {/each}
+  <div class="row" data-codex-setup>
+    <KindIcon kind={{ brand: "codex", title: "Codex" }} size={18} />
+    <div class="what">
+      <div>Codex</div>
+      <div class="desc">{codexText}</div>
+    </div>
+  </div>
 </div>
 <p>
   Claude Code tells how much of your 5-hour and weekly limits is used only to its status line. Install adds one to its settings.json on that machine (a copy

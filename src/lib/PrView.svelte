@@ -4,15 +4,15 @@
   // rex_pr_diff, rex_pr_threads, rex_pr_check_log, rex_pr_act, rex_pr_review).
   //  - Header: title, state, branch → base, author, checks, review decision, actions.
   //  - Overview: the description (Markdown, full height) and the checks; a failed
-  //    check's log can be read here and sent to Claude.
+  //    check's log can be read here and sent to the agent.
   //  - Conversation: comments, reviews (with their verdict) and inline review
   //    threads (file:line, the code they are on; resolved ones folded), in order.
   //  - Files: each file with +/−, a Viewed tick, its diff; a click on a line
   //    number (or a drag over several) starts a comment there, "Comment on file"
   //    one on the whole file. Comments wait in the review tray until submitted as
-  //    one review (Comment, Approve, Request changes) or sent to Claude.
-  // Send to Claude pastes a message (each comment with file:line and the code)
-  // into the Claude Code pane of this tab; it presses Enter only with
+  //    one review (Comment, Approve, Request changes) or sent to the agent.
+  // Send to Claude (or Codex) pastes a message (each comment with file:line and the code)
+  // into the Claude Code or Codex pane of this tab; it presses Enter only with
   // "Paste and send". Everything that changes GitHub or types into a pane asks
   // first, in a dialog naming what it will do; nothing runs on its own.
   import { invoke } from "@tauri-apps/api/core";
@@ -26,8 +26,8 @@
   import { renderMarkdown } from "$lib/g/files";
   import { rex } from "$lib/rex";
   import { prs, type PrTarget } from "./pr.svelte";
-  import { autofix, messageOf } from "./autofix.svelte";
-  import { pasteAndEnter, putInBox } from "./claudeSend";
+  import { autofix, messageOf, NO_PANE, WHICH_PANE } from "./autofix.svelte";
+  import { pasteAndEnter, putInBox } from "./agentSend";
   import Icon from "$lib/ui/Icon.svelte";
   import Menu, { type MenuItem } from "$lib/ui/Menu.svelte";
   import { clip } from "./clip";
@@ -360,9 +360,16 @@
     }
   }
 
-  // ---------------------------------------------------------------- send to Claude
-  const claudePanes = $derived(target.blocks.filter((b) => prs.isClaude(server, target.session, b)));
+  // ---------------------------------------------------------------- send to Claude or Codex
   let send = $state<{ text: string; what: string; clear?: boolean; autofix?: boolean } | null>(null);
+  /** The tab's panes with a coding agent (Claude Code or Codex) to send to. */
+  const agentPanes = $derived(target.blocks.filter((b) => prs.agentOf(server, target.session, b)));
+  const agentName = (b: string) => prs.agentOf(server, target.session, b)?.short ?? "the agent";
+  /** What the Send buttons say: its name when the tab has one kind, else "agent". */
+  const sendName = $derived.by(() => {
+    const names = new Set(agentPanes.map(agentName));
+    return names.size > 1 ? "an agent" : ([...names][0] ?? "Claude");
+  });
 
   // ---------------------------------------------------------------- AutoFix
   const watch = $derived(autofix.watches[url]);
@@ -370,11 +377,11 @@
   let afLogOpen = $state(false);
   /** Why AutoFix can't be turned on now, said where the switch is (it used to just not react). */
   let afWhy = $state("");
-  /** Claude panes to pick from when it isn't clear which one works on this PR. */
+  /** The agents' panes to pick from when it isn't clear which one works on this PR. */
   let afPick = $state<string[]>([]);
   // Also what AutoFix noted by itself, quietly (no notices): the panes to pick from, why it paused.
   const afPicks = $derived(afPick.length ? afPick : (autofix.asks[url] ?? []));
-  const afWhyNow = $derived(afWhy || (watch?.paused ? `Paused: ${watch.paused}. What it found wasn't sent; turn it on again to go on.` : afPicks.length ? "Which Claude Code works on this PR? AutoFix sends only there:" : ""));
+  const afWhyNow = $derived(afWhy || (watch?.paused ? `Paused: ${watch.paused}. What it found wasn't sent; turn it on again to go on.` : afPicks.length ? WHICH_PANE : ""));
   let afBusy = false;
   async function toggleAutofix(e?: Event) {
     const box = e?.currentTarget instanceof HTMLInputElement ? e.currentTarget : null;
@@ -394,10 +401,10 @@
     const why = !d ? "The PR is still loading: try again in a moment." : !open_ ? `The PR is ${(d.state ?? "").toLowerCase() || "not open"}: AutoFix is for open PRs.` : "";
     if (why) return void (afWhy = why);
     const c = await autofix.choose(server, target.session, url, target.blocks);
-    if ("none" in c) return void (afWhy = "No Claude Code pane in this session: start Claude Code in one of its panes (it is found by its process or its status), then turn AutoFix on.");
+    if ("none" in c) return void (afWhy = NO_PANE);
     if ("ask" in c) {
       afPick = c.ask;
-      afWhy = c.ask.length ? "Which Claude Code works on this PR? AutoFix sends only there:" : "";
+      afWhy = c.ask.length ? WHICH_PANE : "";
       return;
     }
     autofix.enable({ url, number: d?.number, server, session: target.session, block: c.block, dir, picked: c.picked, conv: c.conv });
@@ -438,7 +445,7 @@
   }
   function openSend(text: string, what: string, clear = false, af = false) {
     send = { text, what, clear, autofix: af };
-    sendTo = af && watch && claudePanes.includes(watch.block) ? watch.block : claudePanes.includes(sendTo) ? sendTo : (claudePanes[0] ?? "");
+    sendTo = af && watch && agentPanes.includes(watch.block) ? watch.block : agentPanes.includes(sendTo) ? sendTo : (agentPanes[0] ?? "");
     sendOpen = true;
   }
   async function doSend(submit: boolean) {
@@ -448,7 +455,7 @@
     if (s.autofix) {
       await autofix.setBlock(url, sendTo);
       const ok = await autofix.send(url, submit, s.text);
-      note = ok ? { ok: true, text: `${submit ? "Sent" : "Pasted"} the AutoFix findings ${submit ? "to" : "into"} ${blockLabel(sendTo)}.` } : { ok: false, text: watch?.draft ? "Not sent: there is an unsent draft in Claude's input box." : `Not sent: ${watch?.paused ?? watch?.hold ?? "see the AutoFix log"}.` };
+      note = ok ? { ok: true, text: `${submit ? "Sent" : "Pasted"} the AutoFix findings ${submit ? "to" : "into"} ${blockLabel(sendTo)}.` } : { ok: false, text: watch?.draft ? `Not sent: there is an unsent draft in ${agentName(sendTo)}'s input box.` : `Not sent: ${watch?.paused ?? watch?.hold ?? "see the AutoFix log"}.` };
       send = null;
       return;
     }
@@ -456,7 +463,7 @@
       const pane = { server, session: target.session, block: sendTo };
       const r = submit ? await pasteAndEnter(pane, s.text, { turn: true }) : void (await putInBox(pane, s.text));
       if (r && r !== "sent") {
-        note = { ok: false, text: r === "busy" ? "Not sent: there is an unsent draft in Claude's input box, or the box isn't on its screen now." : r === "left" ? `Not sent: it is in the input box of ${blockLabel(sendTo)}, but Enter didn't take. Press Enter there.` : `Not sent: it didn't show up in the input box of ${blockLabel(sendTo)}.` };
+        note = { ok: false, text: r === "busy" ? `Not sent: there is an unsent draft in ${agentName(sendTo)}'s input box, or the box isn't on its screen now.` : r === "left" ? `Not sent: it is in the input box of ${blockLabel(sendTo)}, but Enter didn't take. Press Enter there.` : `Not sent: it didn't show up in the input box of ${blockLabel(sendTo)}.` };
         send = null;
         return;
       }
@@ -567,9 +574,9 @@
       {#if watch?.pending}
         <div class="afp" data-autofix-pending={watch.pending.what.length}>
           <Icon name="warning" size={14} />
-          <span>AutoFix found <b>{watch.pending.what.join("; ")}</b>{watch.draft || watch.hold || watch.paused ? "" : watch.mode === "auto" ? " (goes to Claude when its turn ends)" : ""}.{#if watch.draft} <span data-autofix-draft>Not sent: there is an unsent draft in Claude's input box. It goes when the box is empty.</span>{:else if watch.hold && !watch.paused} <span data-autofix-hold>Not sent yet: {watch.hold}.</span>{/if}</span>
+          <span>AutoFix found <b>{watch.pending.what.join("; ")}</b>{watch.draft || watch.hold || watch.paused ? "" : watch.mode === "auto" ? ` (goes to ${agentName(watch.block)} when its turn ends)` : ""}.{#if watch.draft} <span data-autofix-draft>Not sent: there is an unsent draft in {agentName(watch.block)}'s input box. It goes when the box is empty.</span>{:else if watch.hold && !watch.paused} <span data-autofix-hold>Not sent yet: {watch.hold}.</span>{/if}</span>
           <span class="grow"></span>
-          <Button size="sm" variant="accent" data-autofix-send onclick={() => watch?.pending && openSend(messageOf(watch.pending), "the AutoFix findings", false, true)}>Send to Claude…</Button>
+          <Button size="sm" variant="accent" data-autofix-send onclick={() => watch?.pending && openSend(messageOf(watch.pending), "the AutoFix findings", false, true)}>Send to {agentName(watch.block)}…</Button>
           <Button size="sm" data-autofix-dismiss onclick={() => autofix.dismiss(url)}>Dismiss</Button>
         </div>
       {/if}
@@ -581,7 +588,7 @@
         </div>
         <span class="grow"></span>
         <div class="af" class:on={afOn} data-autofix={afOn ? watch?.mode : "off"}>
-        <label class="sw" title="AutoFix: watch this PR; failed checks, new review comments and conflicts go straight to Claude when no turn is running. Never pushes or comments.">
+        <label class="sw" title="AutoFix: watch this PR; failed checks, new review comments and conflicts go straight to the Claude Code or Codex that made it when no turn is running. Never pushes or comments.">
           <input type="checkbox" data-autofix-toggle checked={afOn} onchange={toggleAutofix} />
           <span class="track"><span class="thumb"></span></span>
           <b>AutoFix</b>
@@ -692,7 +699,7 @@
                         </div>
                       {/each}
                     </div>
-                    {#if claudePanes.length}<div class="acts foot"><Button size="sm" icon="agents" data-pr-thread-send onclick={() => openSend(threadMessage(th), `the thread on ${where(th)}`)}>Send to Claude</Button></div>{/if}
+                    {#if agentPanes.length}<div class="acts foot"><Button size="sm" icon="agents" data-pr-thread-send onclick={() => openSend(threadMessage(th), `the thread on ${where(th)}`)}>Send to {sendName}</Button></div>{/if}
                   </details>
                 {:else}
                   <div class="ev {t.kind} {(t.state ?? '').toLowerCase()}" data-pr-comment data-pr-kind={t.kind}>
@@ -705,7 +712,7 @@
                       {@render time(t.at)}
                     </div>
                     {#if t.body?.trim()}<div class="md eb">{@html md(t.body)}</div>{/if}
-                    {#if t.body?.trim() && claudePanes.length}<div class="acts foot"><Button size="sm" icon="agents" data-pr-note-send onclick={() => openSend(noteMessage(t.who, t.body ?? ""), `the ${t.kind} by ${t.who}`)}>Send to Claude</Button></div>{/if}
+                    {#if t.body?.trim() && agentPanes.length}<div class="acts foot"><Button size="sm" icon="agents" data-pr-note-send onclick={() => openSend(noteMessage(t.who, t.body ?? ""), `the ${t.kind} by ${t.who}`)}>Send to {sendName}</Button></div>{/if}
                   </div>
                 {/if}
               </div>
@@ -855,7 +862,7 @@
       <div class="tray" data-pr-tray={drafts.length}>
         <span class="tc2"><span class="pill" class:has={drafts.length > 0}>{drafts.length}</span> pending comment{drafts.length === 1 ? "" : "s"}</span>
         <input class="rb" bind:value={reviewBody} placeholder="Review summary (optional)" data-pr-review-body />
-        <Button size="sm" icon="agents" data-pr-send-claude disabled={!drafts.length && !reviewBody.trim()} title={claudePanes.length ? "Paste them into this tab's Claude Code pane" : "No Claude Code pane in this tab"} onclick={() => openSend(draftsMessage(), `${drafts.length} review comment${drafts.length === 1 ? "" : "s"}`, true)}>Send to Claude…</Button>
+        <Button size="sm" icon="agents" data-pr-send-claude disabled={!drafts.length && !reviewBody.trim()} title={agentPanes.length ? "Paste them into this tab's Claude Code or Codex pane" : "No Claude Code or Codex pane in this tab"} onclick={() => openSend(draftsMessage(), `${drafts.length} review comment${drafts.length === 1 ? "" : "s"}`, true)}>Send to {sendName}…</Button>
         {#if open_}
           <span class="vsep"></span>
           <Button size="sm" data-pr-submit="REQUEST_CHANGES" disabled={busy || (!drafts.length && !reviewBody.trim())} onclick={() => confirm("review_REQUEST_CHANGES")}>Request changes</Button>
@@ -886,23 +893,23 @@
   {/snippet}
 </Dialog>
 
-<Dialog bind:open={sendOpen} title="Send to Claude" width={760} onclose={() => (send = null)}>
-  {#if !claudePanes.length}
-    <p class="ask" data-pr-send-none>No Claude Code pane in this tab. Start Claude Code in one of its panes first.</p>
+<Dialog bind:open={sendOpen} title="Send to {sendName}" width={760} onclose={() => (send = null)}>
+  {#if !agentPanes.length}
+    <p class="ask" data-pr-send-none>No Claude Code or Codex pane in this tab. Start one in one of its panes first.</p>
   {:else}
     <div class="sendto">
       <span>Into</span>
       <select bind:value={sendTo} data-pr-send-to>
-        {#each claudePanes as b (b)}<option value={b}>{blockLabel(b)}</option>{/each}
+        {#each agentPanes as b (b)}<option value={b}>{blockLabel(b)}{agentPanes.some((x) => agentName(x) !== agentName(b)) ? ` (${agentName(b)})` : ""}</option>{/each}
       </select>
       <span class="muted">You can edit the message first.</span>
     </div>
     <textarea class="sendtext" rows="16" bind:value={() => send?.text ?? "", (v) => send && (send.text = v)} data-pr-send-text></textarea>
-    <p class="muted">“Paste” puts it in Claude's input box for you to read and send. “Paste and send” also presses Enter.</p>
+    <p class="muted">“Paste” puts it in {agentName(sendTo)}'s input box for you to read and send. “Paste and send” also presses Enter.</p>
   {/if}
   {#snippet footer()}
     <Button onclick={() => ((sendOpen = false), (send = null))}>Cancel</Button>
-    {#if claudePanes.length}
+    {#if agentPanes.length}
       <Button data-pr-send-submit onclick={() => doSend(true)}>Paste and send</Button>
       <Button variant="accent" data-pr-send-paste onclick={() => doSend(false)}>Paste</Button>
     {/if}
@@ -915,7 +922,7 @@
   {:else if log}<pre class="log" data-pr-logtext>{log.text}</pre>{#if log.cut}<div class="muted">The last 300 lines.</div>{/if}{/if}
   {#snippet footer()}
     <Button onclick={() => (logOpen = false)}>Close</Button>
-    {#if log?.text && claudePanes.length}<Button variant="accent" data-pr-log-send onclick={() => ((logOpen = false), openSend(logMessage(), `the log of ${log?.name}`))}>Send to Claude…</Button>{/if}
+    {#if log?.text && agentPanes.length}<Button variant="accent" data-pr-log-send onclick={() => ((logOpen = false), openSend(logMessage(), `the log of ${log?.name}`))}>Send to {sendName}…</Button>{/if}
   {/snippet}
 </Dialog>
 

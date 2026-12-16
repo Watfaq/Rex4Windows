@@ -27,6 +27,9 @@ $env:REX4W_PASTE_DIR = "$t\rex4w-paste"
 $clipSaved = if ($Scenario -eq "e-copy") { Get-Clipboard -Raw } else { $null }
 $out = "$t\logs\e.out"; $err = "$t\logs\e.err"
 $p = Start-Process -WindowStyle Hidden -PassThru $Exe -RedirectStandardOutput $out -RedirectStandardError $err
+# The other client some scenarios need (built by `cargo build --examples`).
+$helper = switch ($Scenario) { "e-size" { "phone_client", "rex4w-test-e-size" } "e-clients" { "second_client", "rex4w-test-e-clients" } }
+$h = if ($helper) { Start-Process -WindowStyle Hidden -PassThru (Join-Path (Split-Path $Exe) "examples\$($helper[0]).exe") -ArgumentList $helper[1] -RedirectStandardOutput "$t\logs\helper.out" -RedirectStandardError "$t\logs\helper.err" }
 Remove-Item Env:REX4W_AUTOTEST, Env:REX_PIPE, Env:REX4W_AGENT_PIPE, Env:REX4W_AGENT_UPSTREAM, Env:REX4W_AGENT_WATCH_SECS, Env:REX4W_PASTE_DIR -ErrorAction SilentlyContinue
 Remove-Item "$env:TEMP\rex4w-test-agent-distros-$PID.txt" -ErrorAction SilentlyContinue
 Remove-Item Env:REX4W_AGENT_DISTROS_FILE -ErrorAction SilentlyContinue
@@ -37,6 +40,7 @@ while ((Get-Date) -lt $deadline) {
 }
 Start-Sleep -Milliseconds 300
 Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
+if ($h) { Stop-Process -Id $h.Id -Force -ErrorAction SilentlyContinue }
 Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 if ($Scenario -eq "e-copy") { if ($null -ne $clipSaved) { Set-Clipboard -Value $clipSaved } else { Set-Clipboard -Value $null } }

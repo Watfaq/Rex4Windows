@@ -13,11 +13,16 @@
   import AgentInbox from "./AgentInbox.svelte";
   import KindIcon from "./ui/KindIcon.svelte";
   import { blockKind } from "./progKinds.svelte";
-  import { claude, placeName, type USession } from "./usage/claude.svelte";
-  import { groupUsage, type UGroup, type URow } from "./usage/group";
+  import { AGENTS, type Agent } from "./agents";
+  import { USAGE, paneUse } from "./usage/all";
+  import { claude, placeName } from "./usage/claude.svelte";
+  import CodexWindows from "./usage/CodexWindows.svelte";
+  import { codex, planName, windowName } from "./usage/codex.svelte";
+  import { add, groupUsage, zero, type UGroup, type URow } from "./usage/group";
   import { resources } from "./usage/resources.svelte";
   import { paneIndex } from "./usage/panes.svelte";
-  import { clock, countdown, fmtBytes, fmtCost, fmtPct, fmtTokens, tokensOf } from "./usage/format";
+  import { clock, costOr, costOrTokens, countdown, fmtBytes, fmtCost, fmtPct, fmtTokens, tokensOf } from "./usage/format";
+  import type { Totals } from "./usage/sessions";
 
   type Props = {
     open: boolean;
@@ -39,35 +44,39 @@
     return () => clearInterval(t);
   });
 
-  // Per-pane CPU and memory, and Claude Code usage, while the dashboard is open.
+  // Per-pane CPU and memory, and Claude Code and Codex usage, while the dashboard is open.
   $effect(() => {
     if (!open) return;
     const un = resources.want("*");
     claude.kick();
+    codex.kick();
     for (const id of Object.keys(claude.hosts)) if (!placeName(id)) paneIndex.refresh(id, 5000);
     return un;
   });
 
-  const usageHosts = $derived(Object.keys(claude.hosts).filter((id) => (claude.hosts[id].sum?.records ?? 0) > 0 || claude.hosts[id].sum?.limits.length));
-
   const paneRes = (server: string, session: string, block: string) =>
     resources.hosts[server]?.panes.find((p) => p.session === session && p.block === block);
 
-  /** Claude Code sessions of the last 7 days on every host, with the pane each runs in. */
-  const usageRows = $derived.by(() => {
-    const out: { server: string; s: USession; pane: { session: string; block: string } | null }[] = [];
-    for (const id of usageHosts) {
-      const m = claude.matches(id);
-      const byId = new Map<string, { session: string; block: string }>();
-      for (const [key, us] of Object.entries(m)) {
-        const [, session, block] = key.split("|");
-        byId.set(us.id, { session, block });
-      }
-      for (const s of claude.hosts[id].sum?.sessions ?? []) out.push({ server: id, s, pane: byId.get(s.id) ?? null });
-    }
-    return out;
-  });
-  const usageGroups = $derived(groupUsage(usageRows));
+  const CODEX = { brand: "codex", title: "Codex" };
+  /** Each agent's sessions of the last days on every host, with the pane each runs in. */
+  const tables = $derived(
+    USAGE.map((u) => {
+      const rows = u.rows;
+      return { agent: AGENTS[u.agent], hosts: u.used, rows, groups: groupUsage(rows) };
+    }),
+  );
+  const codexRows = $derived(tables.find((t) => t.agent.id === "codex")!.rows);
+  const anyCodex = $derived(!!codex.newest || codexRows.length > 0);
+  const manyHosts = $derived(new Set(tables.flatMap((t) => t.hosts)).size > 1);
+  const anyUsage = $derived(anyCodex || tables.some((t) => t.hosts.length));
+  const NO_PRICE = "no price";
+  /** Where the numbers come from, under each agent's table. */
+  const FINE: Record<Agent["id"], string> = {
+    claude:
+      "Tokens from Claude Code's transcripts (~/.claude/projects) on each host, counted once per reply. The 5-hour and weekly windows belong to the Claude account, so hosts signed in to the same account are merged; Claude Code used on claude.ai or on computers not connected here isn't counted. Costs are estimates at API list prices; a subscription is billed differently. Windows are estimated from message times unless Claude Code wrote a limit message with the reset time.",
+    codex:
+      "Tokens from Codex's session files (~/.codex/sessions) on each host, Codex's own count. The limits are the plan's official numbers, as of Codex's last reply. Costs are estimates at OpenAI's API list prices (Standard rates, December 2026), “no price” for a model that isn't in that list; a ChatGPT plan is billed differently.",
+  };
 
   // What is unfolded: a project group is open unless closed; its Others row and the top-level Others start folded.
   const OPEN_KEY = "rex4w.usageOpen";
@@ -152,25 +161,25 @@
               <td class="prog">
                 {#if u.pane}<span class="pk"><KindIcon kind={blockKind(u.server, u.pane.session, u.pane.block)} size={14} />{blockLabel(u.server, u.pane.session, u.pane.block)}</span><span class="pane">{sessionLabel(u.server, u.pane.session)}</span>{:else}<span class="dim">—</span>{/if}
               </td>
-              <td title={u.s.cwd}>{project(u.s.cwd)}{#if usageHosts.length > 1}<span class="sub">{serverLabel(u.server)}</span>{/if}</td>
+              <td title={u.s.cwd}>{project(u.s.cwd)}{#if manyHosts}<span class="sub">{serverLabel(u.server)}</span>{/if}</td>
               <td class="dim">{u.s.model.replace(/^claude-/, "")}</td>
               <td class="r num">{fmtTokens(u.s.totals.input)}</td>
               <td class="r num">{fmtTokens(u.s.totals.output)}</td>
               <td class="r num">{fmtTokens(u.s.totals.cache_read)}</td>
               <td class="r num">{fmtTokens(u.s.totals.cache_write)}</td>
-              <td class="r num">{fmtCost(u.s.today.cost)}</td>
-              <td class="r num strong" data-cost={u.s.totals.cost.toFixed(4)}>{fmtCost(u.s.totals.cost)}</td>
+              <td class="r num">{costOr(u.s.today, NO_PRICE)}</td>
+              <td class="r num strong" data-cost={u.s.totals.cost.toFixed(4)} title="{fmtTokens(tokensOf(u.s.totals))} tokens">{costOr(u.s.totals, NO_PRICE)}</td>
               <td class="r dim">{clock(u.s.last, claude.now)}</td>
             </tr>
 {/snippet}
 
-{#snippet group(g: UGroup, parent: string)}
-  {@const k = parent + g.key}
+{#snippet group(g: UGroup, parent: string, pre: string)}
+  {@const k = pre + parent + g.key}
   {@const opn = isOpen(k, !g.groups && !parent)}
   <tr class="ghead" class:nested={!!parent} data-usage-group={g.groups ? "others" : g.label} data-open={opn} tabindex="0" onclick={() => toggle(k, !g.groups && !parent)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggle(k, !g.groups && !parent))}>
     <td colspan="2" title={g.dir}>
       <span class="chev" class:open={opn}><Icon name="chevron-right" size={12} /></span><b>{g.label}</b>
-      {#if g.groups}<span class="sub">{g.groups.length} projects, each under 1%</span>{:else}<span class="sub">{g.shown.length + g.folded.length} {g.shown.length + g.folded.length === 1 ? "session" : "sessions"}{#if usageHosts.length > 1} · {serverLabel(g.server)}{/if}</span>{/if}
+      {#if g.groups}<span class="sub">{g.groups.length} projects, each under 1%</span>{:else}<span class="sub">{g.shown.length + g.folded.length} {g.shown.length + g.folded.length === 1 ? "session" : "sessions"}{#if manyHosts} · {serverLabel(g.server)}{/if}</span>{/if}
     </td>
     <td class="dim r">{pct(g.share)}</td>
     <td class="r num">{fmtTokens(g.total.input)}</td>
@@ -178,12 +187,12 @@
     <td class="r num">{fmtTokens(g.total.cache_read)}</td>
     <td class="r num">{fmtTokens(g.total.cache_write)}</td>
     <td></td>
-    <td class="r num strong" data-group-cost={g.total.cost.toFixed(4)}>{fmtCost(g.total.cost)}</td>
+    <td class="r num strong" data-group-cost={g.total.cost.toFixed(4)}>{costOr(g.total, NO_PRICE)}</td>
     <td></td>
   </tr>
   {#if opn}
     {#if g.groups}
-      {#each g.groups as c (c.key)}{@render group(c, "others/")}{/each}
+      {#each g.groups as c (c.key)}{@render group(c, "others/", pre)}{/each}
     {:else}
       {#each g.shown as u (`${u.server}|${u.s.id}`)}{@render urow(u)}{/each}
       {#if g.folded.length}
@@ -192,13 +201,38 @@
           {#each g.folded as u (`${u.server}|${u.s.id}`)}{@render urow(u)}{/each}
         {/if}
         <tr class="gmore" data-usage-more={g.folded.length} data-open={isOpen(fk, false)} tabindex="0" onclick={() => toggle(fk, false)} onkeydown={(e) => (e.key === "Enter" || e.key === " ") && (e.preventDefault(), toggle(fk, false))}>
-          <td colspan="8">{isOpen(fk, false) ? "Fold" : "Others"} ({g.folded.length} sessions, {pct(g.foldedTotal.cost / (g.total.cost || 1e-12))})</td>
-          <td class="r num">{fmtCost(g.foldedTotal.cost)}</td>
+          <td colspan="8">{isOpen(fk, false) ? "Fold" : "Others"} ({g.folded.length} sessions, {pct(g.total.cost ? g.foldedTotal.cost / g.total.cost : tokensOf(g.foldedTotal) / (tokensOf(g.total) || 1))})</td>
+          <td class="r num">{costOr(g.foldedTotal, NO_PRICE)}</td>
           <td></td>
         </tr>
       {/if}
     {/if}
   {/if}
+{/snippet}
+
+{#snippet models(agent: Agent, days: number, list: { model: string; totals: Totals }[], rows: URow[])}
+  {@const size = (t: Totals) => (list.some((m) => m.totals.cost) ? t.cost : tokensOf(t))}
+  {@const most = Math.max(...list.map((m) => size(m.totals)), 1e-9)}
+  <div class="hostcard {agent.id}" data-usage-models={agent.id}>
+    <div class="hc-title">{agent.short} models <span class="hc-sub">last {days} days</span></div>
+    <ul class="models">
+      {#each list as m (m.model)}
+        <li>
+          <div class="mrow"><span class="mn">{m.model.replace(/^claude-/, "").replace(/-\d{8}$/, "") || "—"}</span><span class="grow"></span><b>{costOr(m.totals, NO_PRICE)}</b></div>
+          <div class="mbar"><i style="width:{(size(m.totals) / most) * 100}%"></i></div>
+          <div class="msub">
+            {fmtTokens(tokensOf(m.totals))} tokens · in {fmtTokens(m.totals.input)} · out {fmtTokens(m.totals.output)} · cache {fmtTokens(m.totals.cache_read + m.totals.cache_write)}
+          </div>
+        </li>
+      {/each}
+    </ul>
+    <div class="hc-title top">Sessions</div>
+    <div class="kpis">
+      <div><b>{rows.filter((r) => r.s.last >= claude.now - 86400e3).length}</b><span>active today</span></div>
+      <div><b>{rows.filter((r) => r.pane).length}</b><span>in panes now</span></div>
+      <div><b>{list.reduce((n, m) => n + m.totals.messages, 0)}</b><span>replies, {days} days</span></div>
+    </div>
+  </div>
 {/snippet}
 
 <Dialog bind:open title="Agents" width={920}>
@@ -219,7 +253,7 @@
     <span class="count" title="working">{counts.working} working</span>
     <span class="count" title="finished">{counts.finished} finished</span>
   </div>
-  {#if claude.live.length && filter !== "usage"}
+  {#if (claude.live.length || anyCodex) && filter !== "usage"}
     <div class="strip">
       {#each claude.live as acc (acc.account?.uuid ?? "")}
         {@const rs = claude.resetsOf(acc)}
@@ -233,70 +267,73 @@
           {#if week}<span class="kv"><span>Week {week.exact ? "" : "est."}</span><b>{countdown(week.end - claude.now)}</b></span>{/if}
         </button>
       {/each}
+      {#if anyCodex}
+        {@const n = codex.newest}
+        <button class="hostu codex" data-codex-strip onclick={() => (filter = "usage")} title="Codex's usage of the ChatGPT plan, as Codex reports it">
+          <KindIcon kind={CODEX} size={14} />
+          <span class="hn">{n ? planName(n.r.plan) : "Codex"}</span>
+          <span class="kv"><span>Today</span><b>{costOrTokens(codexRows.reduce((t, r) => add(t, r.s.today), zero()))}</b></span>
+          {#each n?.r.windows ?? [] as w, i (i)}
+            {#if w.resets_at === null || w.resets_at > claude.now}<span class="kv"><span>{windowName(w.window_minutes)}</span><b>{Math.round(w.used_percent)}%{w.resets_at !== null ? ` · ${countdown(w.resets_at - claude.now)}` : ""}</b></span>{/if}
+          {/each}
+        </button>
+      {/if}
     </div>
   {/if}
   {#if filter === "usage"}
-    {#if usageHosts.length}
-      <div class="hosts">
+    {#if anyUsage}
+      <!-- Both agents' limits first, side by side; then their models; then the sessions. -->
+      <div class="hosts" data-usage-cards>
         {#each claude.live as acc (acc.account?.uuid ?? "")}
-          {@const maxCost = Math.max(...acc.models.map((m) => m.week.cost), 1e-9)}
-          {@const sums = acc.hosts.map((x) => claude.hosts[x.server]?.sum).filter((x) => !!x)}
           <div class="hostcard">
             <div class="hc-title"><Icon name="spark" size={14} /> Claude account <span class="hc-sub">Claude Code on the devices connected here</span></div>
             <ClaudeWindows {acc} label={(id) => (id === "shell:test" ? "devbox" : serverLabel(id))} />
           </div>
-          <div class="hostcard">
-            <div class="hc-title">Models <span class="hc-sub">last 7 days</span></div>
-            <ul class="models">
-              {#each acc.models as m (m.model)}
-                <li>
-                  <div class="mrow"><span class="mn">{m.model.replace(/^claude-/, "").replace(/-\d{8}$/, "")}</span><span class="grow"></span><b>{fmtCost(m.week.cost)}</b></div>
-                  <div class="mbar"><i style="width:{(m.week.cost / maxCost) * 100}%"></i></div>
-                  <div class="msub">
-                    {fmtTokens(tokensOf(m.week))} tokens · in {fmtTokens(m.week.input)} · out {fmtTokens(m.week.output)} · cache {fmtTokens(m.week.cache_read + m.week.cache_write)}
-                  </div>
-                </li>
-              {/each}
-            </ul>
-            <div class="hc-title top">Sessions</div>
-            <div class="kpis">
-              <div><b>{sums.reduce((n, x) => n + x.sessions.filter((y) => y.last >= claude.now - 86400e3).length, 0)}</b><span>active today</span></div>
-              <div><b>{acc.hosts.reduce((n, x) => n + Object.keys(claude.matches(x.server)).length, 0)}</b><span>in panes now</span></div>
-              <div><b>{acc.week.messages}</b><span>replies, 7 days</span></div>
-            </div>
-          </div>
         {/each}
+        {#if anyCodex}
+        <div class="hostcard codex" data-usage-codex>
+          <div class="hc-title"><KindIcon kind={CODEX} size={14} /> Codex <span class="hc-sub">the ChatGPT plan, as Codex reports it</span></div>
+          {#if codex.newest}<CodexWindows label={serverLabel} />{:else}<span class="dim">No limits reported in the last 8 days</span>{/if}
+        </div>
+        {/if}
+        {#each claude.live as acc (acc.account?.uuid ?? "")}
+          {@render models(AGENTS.claude, 7, acc.models.map((m) => ({ model: m.model, totals: m.week })), tables[0].rows.filter((r) => acc.hosts.some((h) => h.server === r.server)))}
+        {/each}
+        {#if anyCodex}{@render models(AGENTS.codex, 8, codex.models, codexRows)}{/if}
       </div>
-      <table class="agents usage">
-        <thead>
-          <tr><th>Pane</th><th>Project</th><th>Model</th><th class="r">Input</th><th class="r">Output</th><th class="r">Cache rd</th><th class="r">Cache wr</th><th class="r">Today</th><th class="r">Session</th><th class="r">Last</th></tr>
-        </thead>
-        <tbody>
-          {#each usageGroups as g (g.key)}
-            {@render group(g, "")}
-          {/each}
-        </tbody>
-      </table>
-      <p class="fine">
-        Tokens from Claude Code's transcripts (~/.claude/projects) on each host, counted once per reply. The 5-hour and weekly windows belong to
-        the Claude account, so hosts signed in to the same account are merged; Claude Code used on claude.ai or on computers not connected here
-        isn't counted. Costs are estimates at API list prices; a subscription is billed differently. Windows are estimated from message times
-        unless Claude Code wrote a limit message with the reset time.
-      </p>
-    {:else}
-      <EmptyState icon="spark" title="No Claude Code usage found" text="Usage is read from Claude Code's transcripts on this PC and on ssh and WSL servers." />
+    {/if}
+    {#each tables as t (t.agent.id)}
+      {#if t.hosts.length || (t.agent.id === "codex" && anyCodex)}
+        <div class="hc-title tt {t.agent.id}"><KindIcon kind={{ brand: t.agent.id, title: t.agent.name }} size={14} /> {t.agent.name} sessions</div>
+        {#if t.rows.length}
+          <table class="agents usage" data-usage-table={t.agent.id}>
+            <thead>
+              <tr><th>Pane</th><th>Project</th><th>Model</th><th class="r">Input</th><th class="r">Output</th><th class="r">Cache rd</th><th class="r">Cache wr</th><th class="r">Today</th><th class="r">Session</th><th class="r">Last</th></tr>
+            </thead>
+            <tbody>
+              {#each t.groups as g (g.key)}
+                {@render group(g, "", t.agent.id === "claude" ? "" : `${t.agent.id}:`)}
+              {/each}
+            </tbody>
+          </table>
+        {/if}
+        <p class="fine">{FINE[t.agent.id]}</p>
+      {/if}
+    {/each}
+    {#if !anyUsage}
+      <EmptyState icon="spark" title="No Claude Code or Codex usage found" text="Usage is read from their session files on this PC and on ssh and WSL servers." />
     {/if}
   {:else if filter === "attention"}
     <AgentInbox {open} {serverLabel} {sessionLabel} {blockLabel} onjump={(server, session, block) => go({ server, session, block })} />
   {:else if rows.length}
     <table class="agents">
       <thead>
-        <tr><th></th><th>Program</th><th>State</th><th>Detail</th><th>Session</th><th>Host</th><th class="r">CPU · RAM</th><th class="r">Claude</th><th class="r">Since</th></tr>
+        <tr><th></th><th>Program</th><th>State</th><th>Detail</th><th>Session</th><th>Host</th><th class="r">CPU · RAM</th><th class="r" title="Estimated cost of the session">Usage</th><th class="r">Since</th></tr>
       </thead>
       <tbody>
         {#each rows as r (`${r.server}|${r.session}|${r.block}`)}
           {@const pr = paneRes(r.server, r.session, r.block)}
-          {@const cu = claude.pane(r.server, r.session, r.block)}
+          {@const u = paneUse(r.server, r.session, r.block)}
           <tr
             class="row {r.status.state}"
             data-row-state={r.status.state}
@@ -313,7 +350,7 @@
             <td>{r.sessionName}</td>
             <td class="dim">{r.host}</td>
             <td class="r dim num">{pr ? `${fmtPct(pr.cpu)} · ${fmtBytes(pr.mem)}` : ""}</td>
-            <td class="r num" title={cu ? `${fmtTokens(tokensOf(cu.totals))} tokens this session` : ""}>{cu ? fmtCost(cu.totals.cost) : ""}</td>
+            <td class="r num" title={u ? `${fmtTokens(tokensOf(u.s.totals))} tokens this session` : ""}>{u ? costOrTokens(u.s.totals) : ""}</td>
             <td class="r dim">{ago(r.status.since)}</td>
           </tr>
         {/each}
@@ -452,6 +489,9 @@
   .hostu :global(svg) {
     color: var(--meter-claude);
   }
+  .hc-title.tt {
+    margin: var(--sp-6) 0 var(--sp-3);
+  }
   .hn {
     color: var(--text-1);
     font-weight: var(--fw-semibold);
@@ -491,8 +531,20 @@
   .hc-title :global(svg) {
     color: var(--meter-claude);
   }
+  .hostu.codex :global(svg),
+  .codex .hc-title :global(svg),
+  .hc-title.codex :global(svg) {
+    color: var(--meter-codex);
+  }
+  .hostcard.codex .mbar i {
+    background: var(--meter-codex);
+  }
   table.usage td {
-    max-width: 190px;
+    max-width: 150px;
+  }
+  table.usage td,
+  table.usage th {
+    padding-inline: var(--sp-3);
   }
   table.usage th {
     white-space: nowrap;

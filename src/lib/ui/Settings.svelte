@@ -238,7 +238,7 @@
         onchange={(v: "auto" | "ask" | "off") => setSetting("session.restore", v)}
       />
     {/snippet}
-    {@render row("history", "Tabs after a restart", "Restore: the tabs a reboot or server restart took come back by themselves (shells in their folders, Claude Code conversations resumed), with Undo for a few seconds. Ask: a notice offers it", restoreCtl)}
+    {@render row("history", "Tabs after a restart", "Restore: the tabs a reboot or server restart took come back by themselves (shells in their folders, Claude Code and Codex conversations resumed), with Undo for a few seconds. Ask: a notice offers it", restoreCtl)}
     {#snippet copySelCtl()}
       <Toggle label="Copy on select" checked={settings["terminal.copyOnSelect"]} onchange={(v) => setSetting("terminal.copyOnSelect", v)} />
     {/snippet}
@@ -299,14 +299,14 @@
     {#snippet doneCtl()}
       <Toggle label="Agent finished" checked={settings["notifications.done"]} onchange={(v) => setSetting("notifications.done", v)} />
     {/snippet}
-    {@render row("check", "An agent finished", "Claude Code and other agents that report their status: when one goes from working to done", doneCtl)}
+    {@render row("check", "An agent finished", "Claude Code, Codex and other agents that report their status: when one goes from working to done", doneCtl)}
     {#snippet stuckCtl()}
       <input class="text num" type="number" min="0" max="240" step="1" value={settings["agents.stuckMinutes"]} aria-label="Minutes" onchange={(e) => setSetting("agents.stuckMinutes", Math.min(240, Math.max(0, Math.round(+e.currentTarget.value || 0))))} />
     {/snippet}
     {#snippet afCtl()}
       <Toggle label="AutoFix my PRs" checked={settings["autofix.auto"]} onchange={(v) => setSetting("autofix.auto", v)} />
     {/snippet}
-    {@render row("check", "AutoFix my PRs by itself", "Your own open PRs get AutoFix on when the Claude Code conversation that created them is open in the session: what is found goes only to that conversation, and not while you are using its pane. Others' PRs never. Each PR can still be turned off", afCtl)}
+    {@render row("check", "AutoFix my PRs by itself", "Your own open PRs get AutoFix on when the Claude Code or Codex conversation that created them is open in the session: what is found goes only to that conversation, and not while you are using its pane. Others' PRs never. Each PR can still be turned off", afCtl)}
     {@render row("warning", "An agent may be stuck after (minutes)", "It says it is working but its screen hasn't changed (timers and spinners aside) for this long: marked in the sidebar and told once. 0 turns it off", stuckCtl)}
   </div>
 
@@ -397,11 +397,11 @@
       </span>
     {/snippet}
     {#snippet keybarCtl()}<Toggle label="Show the key bar" checked={settings["keybar.show"]} onchange={(v) => setSetting("keybar.show", v)} />{/snippet}
-    {@render row("keyboard", "Key bar", "Buttons under the panes that send Enter, Esc, Tab, arrows, 1/2/3 and Ctrl+C to the focused pane, for answering Claude Code with the mouse", keybarCtl)}
+    {@render row("keyboard", "Key bar", "Buttons under the panes that send Enter, Esc, Tab, arrows, 1/2/3 and Ctrl+C to the focused pane, for answering Claude Code or Codex with the mouse", keybarCtl)}
     {@render row("keyboard", "Show shortcuts while a modifier is held", "Hold Ctrl, Alt or Ctrl+Shift for a moment (milliseconds) to see the keys that go with them", hintsCtl)}
   </div>
 
-  <h3 data-section="usage">Claude usage</h3>
+  <h3 data-section="usage">Claude and Codex usage</h3>
   {#if ui.settingsOpen}<OfficialSetup />{/if}
   <h3>Startup</h3>
   <div class="group">

@@ -4,6 +4,7 @@
   import { dropbus } from "$lib/dropbus";
   import { onMount } from "svelte";
   import { invoke, Channel } from "@tauri-apps/api/core";
+  import { listen } from "@tauri-apps/api/event";
   import { touch } from "./presence";
   import { Terminal } from "@xterm/xterm";
   import { FitAddon } from "@xterm/addon-fit";
@@ -26,6 +27,8 @@
     blockId: string;
     clientId: string;
     focused: boolean;
+    /** Who sizes this block, from the session's view (null: nobody, or not known yet). */
+    blockOwner?: string | null;
     /** False while its tab is in the background (kept mounted, just hidden). */
     visible?: boolean;
     /** For the right-click menu. */
@@ -35,7 +38,7 @@
     onpark?: () => void;
     onfocus?: () => void;
   };
-  let { server, sessionId, blockId, clientId, focused, visible = true, onfocus, onsplit, onclosepane, onpark }: Props = $props();
+  let { server, sessionId, blockId, clientId, focused, blockOwner = null, visible = true, onfocus, onsplit, onclosepane, onpark }: Props = $props();
 
   let host: HTMLElement;
   let term: Terminal;
@@ -88,7 +91,12 @@
       switch (m.type) {
         case "resize":
           owner = !m.owner || m.owner === clientId;
-          if (!owner && (m.cols !== term.cols || m.rows !== term.rows)) term.resize(m.cols, m.rows);
+          if (m.cols !== term.cols || m.rows !== term.rows) {
+            // Ours, but not the size of this pane: the block came back from another client (a phone
+            // that left), and this view still has that client's size. Or an echo of a size since changed.
+            if (m.owner === clientId) reassert();
+            else term.resize(m.cols, m.rows);
+          }
           break;
         case "theme":
           serverColors = { foreground: hex(m.foreground), background: hex(m.background), cursor: hex(m.cursor) };
@@ -102,6 +110,7 @@
           break;
         case "resumed":
           notice = "";
+          reassert();
           break;
         case "closed":
           open = false;
@@ -146,12 +155,82 @@
   }
 
   /** Own the block again (session.own_block take) and size it for this window. */
-  export async function takeOver() {
+  export function takeOver(): Promise<void> {
+    return (taking ??= take().finally(() => (taking = undefined)));
+  }
+  let taking: Promise<void> | undefined;
+  async function take() {
     await invoke("rex_call", { server, method: "session.own_block", payload: { session_id: sessionId, block_ids: [blockId], mode: "take" } });
     owner = true;
-    fit.fit();
+    if (disposed) return;
+    refit();
     await invoke("rex_resize", { ...ids(), cols: term.cols, rows: term.rows });
   }
+
+  // ---- whose size
+  // A terminal has the size its owner asked for. Another client (Rex on a phone) takes the block
+  // when it is used there, and this view then follows that size. It is taken back when the user is
+  // at this window again: the window gets focus, or a click, key or wheel in it. Never just because
+  // the other client changed the size: this window may keep focus on an empty desk, and the two
+  // would take the block from each other forever.
+  const laidOut = () => host.clientWidth > 0 && host.clientHeight > 0;
+  function refit() {
+    if (owner && laidOut()) fit.fit();
+  }
+  let reassertTimer: ReturnType<typeof setTimeout> | undefined;
+  let reassertTake = false;
+  /** Send this pane's size again, though it is the same here. `user`: they are at this window, so
+   * take the block back if another client has it. */
+  function reassert(user = false) {
+    reassertTake ||= user;
+    clearTimeout(reassertTimer);
+    reassertTimer = setTimeout(() => {
+      const take = reassertTake;
+      reassertTake = false;
+      if (disposed || !open || !laidOut()) return;
+      if (!owner) {
+        if (take && visible) takeOver().catch((e) => console.warn("take over", e));
+        return;
+      }
+      fit.fit();
+      invoke("rex_resize", { ...ids(), cols: term.cols, rows: term.rows }).catch((e) => console.warn("resize", e));
+    }, 150);
+  }
+  /** When the user last clicked, typed or scrolled in this window. */
+  let userAt = -Infinity;
+  function watchUser() {
+    const input = () => {
+      userAt = performance.now();
+      if (!owner) reassert(true);
+    };
+    const focus = () => reassert(true);
+    const shown = () => document.visibilityState === "visible" && reassert(document.hasFocus());
+    const inputs = ["pointerdown", "keydown", "wheel"] as const;
+    for (const t of inputs) window.addEventListener(t, input, { capture: true, passive: true });
+    window.addEventListener("focus", focus);
+    document.addEventListener("visibilitychange", shown);
+    const un = listen("rex-window-focused", focus);
+    return () => {
+      clearTimeout(reassertTimer);
+      for (const t of inputs) window.removeEventListener(t, input, { capture: true });
+      window.removeEventListener("focus", focus);
+      document.removeEventListener("visibilitychange", shown);
+      un.then((f) => f());
+    };
+  }
+  // An owner that changes without a new size isn't in the stream; the session's view has it.
+  $effect(() => {
+    const o = blockOwner;
+    if (!term || !o || !clientId) return;
+    owner = o === clientId;
+    if (owner) reassert();
+  });
+  // Its tab or pane comes to the front. The session's active tab is shared, so a phone moves it
+  // too: only a move that follows the user's own click or key here takes the block.
+  $effect(() => {
+    void focused;
+    if (visible && term) reassert(performance.now() - userAt < 3000);
+  });
 
   export function focus() {
     term?.focus();
@@ -281,6 +360,8 @@
   async function flush() {
     sending = true;
     while (queue.length) {
+      // Typed here while another client sizes the block: the program gets this size first.
+      if (!owner && visible && laidOut() && queue.some((i) => !("write" in i))) await takeOver().catch((e) => console.warn("take over", e));
       const items = queue.splice(0);
       try {
         await invoke("rex_input", { ...ids(), items });
@@ -313,7 +394,7 @@
     };
     if (!term) return;
     Object.assign(term.options, opts);
-    if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
+    refit();
   });
 
   $effect(() => {
@@ -347,7 +428,7 @@
     if (!term) return;
     pool.setVisible(blockId, v);
     // Catch up with a size change made while it was hidden.
-    if (v && host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
+    if (v) refit();
   });
 
   /** Over a link: say a click opens it. */
@@ -440,16 +521,16 @@
       ctx = { x: e.clientX - r.left, y: e.clientY - r.top };
     });
 
-    const ro = new ResizeObserver(() => {
-      if (host.clientWidth > 0 && host.clientHeight > 0) fit.fit();
-    });
+    const ro = new ResizeObserver(refit);
     ro.observe(host);
+    const unwatch = watchUser();
 
     retry();
 
     return () => {
       disposed = true;
       ro.disconnect();
+      unwatch();
       invoke("rex_close_terminal", ids());
       delete (window as any).__rexTerms[blockId];
       pool.unregister(blockId);

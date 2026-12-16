@@ -1,5 +1,5 @@
 // AutoFix: watches pull requests the user turned it on for (in the PR view),
-// and brings what needs fixing to the tab's Claude Code pane.
+// and brings what needs fixing to the tab's Claude Code or Codex pane.
 //  - Every 30 s per PR while a check runs, else every 60 s (driven from the app's Rust side
 //    too, so a minimized window isn't slowed down by the webview's background throttling) (gh where its repository is, read only: rex_pr_detail,
 //    rex_pr_threads, rex_pr_check_log), it looks for: checks that failed (with
@@ -7,22 +7,22 @@
 //    requested, or with text), new inline review comments (file:line and the
 //    code), and merge conflicts.
 //  - Comments, replies and reviews under the user's own account aren't findings, whoever wrote them:
-//    Claude Code posts as the user, so they would only come back to it. (The PR view sends any by hand.)
+//    the agent posts as the user, so they would only come back to it. (The PR view sends any by hand.)
 //  - Each finding is handled once (remembered per PR across restarts): a check once per commit, the
-//    same text by the same account once. At most one message goes to Claude per PR every minute
-//    (later findings wait and go together), and after `most` in an hour it pauses: Claude's answers
+//    same text by the same account once. At most one message goes to the agent per PR every minute
+//    (later findings wait and go together), and after `most` in an hour it pauses: its answers
 //    may be what brings the next finding.
-//  - Sent straight away: pasted into the Claude pane and Enter pressed, only
-//    while Claude Code can take it (no turn running, not asking a question;
+//  - Sent straight away: pasted into the agent's pane and Enter pressed, only
+//    while it can take it (no turn running, not asking a question;
 //    background tasks don't count) and its input box has no unsent draft; else
 //    it waits (shown in the PR view, with why and Send) and goes then.
-//  - Only to the Claude Code conversation that created the PR (it ran gh pr create: claudeAt.ts),
+//  - Only to the conversation that created the PR (it ran gh pr create: agentAt.ts),
 //    or the one in the pane the user picked. Being on its branch or having linked it isn't enough.
 //    Its id is kept; right before each send the pane must still be in its session and run that
 //    same conversation. Anything that can't be told for certain: nothing is sent.
 //  - Not into a pane the user is using (typed in it, sent Claude something or had it in front in
 //    the last minutes, presence.ts). Enter is checked to have taken, and pressed again until it has
-//    (claudeSend.ts); if it never does, the text stays in the box and AutoFix pauses for that PR.
+//    (agentSend.ts); if it never does, the text stays in the box and AutoFix pauses for that PR.
 //    (There was an "Ask first" mode; watches saved with it send now too.)
 //  - It stops by itself when the PR is merged or closed. It never pushes,
 //    comments or changes anything on GitHub. A log per PR says what it did.
@@ -32,9 +32,10 @@ import { prs } from "./pr.svelte";
 import { rex } from "./rex";
 import { listen } from "@tauri-apps/api/event";
 import { settings } from "./settings.svelte";
-import { claudeTurn, promptOf, DRAFT } from "./claudeReady";
-import { claudeAt, type ClaudeNow } from "./claudeAt";
-import { enterAgain, pasteAndEnter, putInBox } from "./claudeSend";
+import { agentTurn, promptOf, DRAFT } from "./agentReady";
+import { agentAt, type AgentNow } from "./agentAt";
+import { AGENTS, ANY_AGENT, type AgentId } from "./agents";
+import { enterAgain, pasteAndEnter, putInBox } from "./agentSend";
 import { lastAt, mark } from "./presence";
 
 export type AutoMode = "auto";
@@ -43,8 +44,9 @@ export type Watch = {
   number?: number;
   server: string;
   session: string;
-  /** The Claude Code pane it goes to. */
+  /** The agent's pane it goes to, and which agent that is (not kept before there was more than Claude Code). */
   block: string;
+  agent?: AgentId;
   /** The conversation in that pane when it was turned on: only it gets anything. */
   conv?: string;
   /** Where gh runs. */
@@ -52,11 +54,11 @@ export type Watch = {
   mode: AutoMode;
   /** Findings already handled (their keys). */
   seen: string[];
-  /** Findings waiting to go: for the user (ask), or for Claude to be idle (auto). */
+  /** Findings waiting to go: for the user (ask), or for the agent to be idle (auto). */
   pending: { head: string; parts: string[]; at: number; what: string[] } | null;
   /** Turned off (or stopped by itself); kept for its log. */
   off?: boolean;
-  /** The user picked the pane themself (else it is the pane whose Claude created the PR). */
+  /** The user picked the pane themself (else it is the pane whose conversation created the PR). */
   picked?: boolean;
   lastSent: number;
   lastLook: number;
@@ -68,7 +70,7 @@ export type Watch = {
   paused?: string;
   /** A check was running at the last look: looked at more often. */
   running?: boolean;
-  /** What is found waits because the user has an unsent draft in Claude's input box. */
+  /** What is found waits because the user has an unsent draft in the agent's input box. */
   draft?: boolean;
   /** Why what is found waits otherwise (the user is at that pane, its conversation can't be told). */
   hold?: string;
@@ -99,7 +101,7 @@ const textKey = (f: { by?: string; text?: string }) => (f.text ? [`text:${f.by ?
 
 class AutoFix {
   watches = $state<Record<string, Watch>>({});
-  /** How often each PR is looked at, and the least time between two messages to Claude (ms). Tests shorten them. */
+  /** How often each PR is looked at, and the least time between two messages to the agent (ms). Tests shorten them. */
   /** How often a PR is looked at: `every`, or `everyRunning` while one of its checks runs. */
   every = 60_000;
   everyRunning = 30_000;
@@ -109,7 +111,7 @@ class AutoFix {
   /** How long the user must have been away from a pane before something goes there by itself. */
   away = 5 * 60_000;
   /** What tells which conversation runs in a pane (tests put another in). */
-  at = claudeAt;
+  at = agentAt;
   private unlisten: (() => void) | null = null;
   private timer: ReturnType<typeof setInterval> | null = null;
   private busy = new Set<string>();
@@ -125,7 +127,7 @@ class AutoFix {
         if (!w.off && !w.conv) {
           w.off = true;
           w.rebind = !w.picked;
-          w.paused = "it isn't known which Claude Code conversation it was for";
+          w.paused = "it isn't known which conversation it was for";
         }
       }
     } catch {
@@ -144,7 +146,7 @@ class AutoFix {
     return this.watches[url];
   }
 
-  /** Turn AutoFix on for a PR, sending to the conversation now in the given Claude pane. What is
+  /** Turn AutoFix on for a PR, sending to the conversation now in the given pane. What is
    * already there counts as seen, except failed checks and conflicts (those are what it is for);
    * after a pause, what was seen and still waits is kept. */
   enable(t: { url: string; number?: number; server: string; session: string; block: string; dir: string; picked?: boolean; conv?: string }) {
@@ -153,6 +155,7 @@ class AutoFix {
     this.watches[t.url] = { ...t, mode: "auto", seen: keep ? was.seen : [], pending: keep ? was.pending : null, put: keep ? was.put : undefined, lastSent: 0, lastLook: 0, log: was?.log ?? [] };
     delete this.asks[t.url];
     const w = this.watches[t.url];
+    w.agent = prs.agentOf(w.server, w.session, w.block)?.id;
     this.log(w, `On, to ${this.where(w)}.`);
     this.save();
     if (!t.conv) void this.bind(w);
@@ -186,9 +189,9 @@ class AutoFix {
     const w = this.watches[url];
     return !!w && !w.off;
   }
-  /** Which pane a PR's AutoFix goes to, among the Claude Code panes of the session (every tab):
+  /** Which pane a PR's AutoFix goes to, among the agents' panes of the session (every tab):
    * the one whose conversation created the PR, if there is exactly one (being on its branch or
-   * having linked it doesn't count); else the only Claude pane, if `tab` (the tab it was turned on
+   * having linked it doesn't count); else the only agent's pane, if `tab` (the tab it was turned on
    * from) has exactly one. Otherwise the user picks (`ask`; `several`: more than one created it);
    * never the focused or active pane by default. */
   async choose(server: string, session: string, url: string, tab: string[]): Promise<{ block: string; picked?: boolean; conv?: string } | { ask: string[]; several?: boolean } | { none: true }> {
@@ -196,22 +199,22 @@ class AutoFix {
       .call<{ blocks: { block_id: string }[] }>(server, "session.list_blocks", { session_id: session })
       .then((r) => (r.blocks ?? []).map((b) => b.block_id))
       .catch(() => tab);
-    const claude = [...new Set([...tab, ...all])].filter((b) => prs.isClaude(server, session, b));
-    if (!claude.length) return { none: true };
-    const now = await Promise.all(claude.map(async (b) => [b, await this.at(server, session, b, 30_000)] as const));
+    const panes = [...new Set([...tab, ...all])].filter((b) => prs.agentOf(server, session, b));
+    if (!panes.length) return { none: true };
+    const now = await Promise.all(panes.map(async (b) => [b, await this.at(server, session, b, 30_000)] as const));
     const owners = now.filter(([, c]) => c?.created.includes(url));
     if (owners.length === 1) return { block: owners[0][0], conv: owners[0][1]!.id };
     if (owners.length) return { ask: owners.map(([b]) => b), several: true };
-    const inTab = claude.filter((b) => tab.includes(b));
-    if (inTab.length === 1 && claude.length === 1) return { block: inTab[0], picked: true, conv: now[0][1]?.id };
-    return { ask: claude };
+    const inTab = panes.filter((b) => tab.includes(b));
+    if (inTab.length === 1 && panes.length === 1) return { block: inTab[0], picked: true, conv: now[0][1]?.id };
+    return { ask: panes };
   }
   /** Setting autofix.auto: AutoFix on by itself for the user's own open PRs of a session's
-   * Claude Code panes whose conversation created them. A PR AutoFix was ever on for (turned off
+   * agent panes whose conversation created them. A PR AutoFix was ever on for (turned off
    * since, or stopped) is left alone; when several conversations created it, the user is asked
    * once, in the PR view. Others' PRs never. */
   private offered = new Set<string>();
-  /** PRs AutoFix would go on for by itself, but which Claude Code pane isn't clear: the panes to pick from. */
+  /** PRs AutoFix would go on for by itself, but which agent's pane isn't clear: the panes to pick from. */
   asks = $state<Record<string, string[]>>({});
   private choosing = new Set<string>();
   async autoOn(server: string, session: string, blocks: string[]) {
@@ -235,7 +238,7 @@ class AutoFix {
           const dir = prs.dirOf(server, session, c.block) ?? "~";
           this.enable({ url, number: p.pr.number, server, session, block: c.block, dir, conv: c.conv });
         } else if ("ask" in c && c.several) {
-          // Several Claude Code panes created it (a copied conversation): which one is the user's call.
+          // Several panes' conversations created it (a copied conversation): which one is the user's call.
           // Said quietly: a mark on the PR, the panes to pick from in the PR view. No notice.
           this.offered.add(url);
           this.asks[url] = c.ask;
@@ -252,12 +255,17 @@ class AutoFix {
     if (!w || w.block === block) return;
     w.block = block;
     w.picked = true;
+    w.agent = prs.agentOf(w.server, w.session, block)?.id;
     w.conv = undefined;
     this.log(w, `To ${this.where(w)} (picked).`);
     this.save();
     const c = await this.at(w.server, w.session, block);
     if (c && w.block === block) w.conv = c.id;
     this.save();
+  }
+  /** What the agent it goes to is called. */
+  nameOf(w: Watch) {
+    return (prs.agentOf(w.server, w.session, w.block) ?? AGENTS[w.agent ?? "claude"]).name;
   }
   /** "session · pane", for the log and the PR view. */
   where(w: { server: string; session: string; block: string }) {
@@ -266,14 +274,14 @@ class AutoFix {
   }
   /** Does the pane still run the conversation this PR is for? If not, why (`gone`: for good, so it
    * pauses); when it can't be told for certain, why it waits (`unsure`). Asked afresh each time. */
-  async check(w: Watch): Promise<{ now: ClaudeNow } | { gone: string } | { unsure: string }> {
+  async check(w: Watch): Promise<{ now: AgentNow } | { gone: string } | { unsure: string }> {
     const blocks = await rex
       .call<{ blocks: { block_id: string }[] }>(w.server, "session.list_blocks", { session_id: w.session })
       .then((r) => (r.blocks ?? []).map((b) => b.block_id))
       .catch(() => null);
     if (!blocks) return { unsure: "its session can't be read now" };
     if (!blocks.includes(w.block)) return { gone: `its pane (${this.where(w)}) is gone from that session` };
-    if (!prs.isClaude(w.server, w.session, w.block)) return { gone: `Claude Code isn't running in ${this.where(w)} any more` };
+    if (!prs.agentOf(w.server, w.session, w.block)) return { gone: `${this.nameOf(w)} isn't running in ${this.where(w)} any more` };
     const now = await this.at(w.server, w.session, w.block);
     if (!now) return { unsure: "which conversation is in that pane can't be told for certain now" };
     if (!w.conv) return { unsure: "which conversation it is for isn't known (turn AutoFix off and on again)" };
@@ -385,7 +393,7 @@ class AutoFix {
       const head = `AutoFix for PR #${d.number} “${d.title ?? ""}” (${d.headRefName} → ${d.baseRefName}): ${d.url ?? url}`;
       w.pending = { head, parts: [...(w.pending?.parts ?? []), ...fresh.map((f) => f.part)], what: [...(w.pending?.what ?? []), ...fresh.map((f) => f.what)], at: Date.now() };
       this.log(w, `Found: ${fresh.map((f) => f.what).join("; ")}.`);
-      // Sent when Claude is idle; till then the PR shows it (no notice).
+      // Sent when the agent is idle; till then the PR shows it (no notice).
       this.deliver(w);
     } catch (e) {
       this.log(w, `Couldn't look: ${clip(`${e}`, 160)}`);
@@ -395,7 +403,7 @@ class AutoFix {
     }
   }
 
-  /** `found` without what is under the user's own account (their words and what Claude Code posted as
+  /** `found` without what is under the user's own account (their words and what an agent posted as
    * them), and without a text the same account already posted. While it isn't known whose account
    * that is, comments are left for the next look. */
   private async othersNew<F extends { key: string; what: string; base: boolean; by?: string; text?: string }>(w: Watch, found: F[]): Promise<F[]> {
@@ -417,7 +425,7 @@ class AutoFix {
     });
   }
 
-  /** Auto-send: paste and Enter if Claude can take it and it has been long enough since the last one. */
+  /** Auto-send: paste and Enter if the agent can take it and it has been long enough since the last one. */
   private async deliver(w: Watch) {
     if (!w.pending || this.delivering.has(w.url)) return;
     if (Date.now() - w.lastSent < this.gap) return;
@@ -427,7 +435,7 @@ class AutoFix {
     try {
       // While the user is at that pane, not even looked at further.
       if (await this.here(w)) return;
-      if (prs.isClaude(w.server, w.session, w.block) && (await claudeTurn(w)) !== "ready") {
+      if (prs.agentOf(w.server, w.session, w.block) && (await agentTurn(w)) !== "ready") {
         w.hold = undefined;
         return;
       }
@@ -448,7 +456,7 @@ class AutoFix {
     return true;
   }
 
-  /** Paste the waiting message into the Claude pane (and press Enter when `submit`). `auto`: by
+  /** Paste the waiting message into the agent's pane (and press Enter when `submit`). `auto`: by
    * itself, so not while the user is at that pane. */
   async send(url: string, submit: boolean, text?: string, auto = false) {
     const w = this.watches[url];
@@ -488,7 +496,7 @@ class AutoFix {
       // Text the user typed there and hasn't sent would go along with it: wait (said in the PR view).
       const box = await promptOf(w);
       if (submit && !box) {
-        this.holdFor(w, "Claude Code's input box isn't on its screen now");
+        this.holdFor(w, `${this.nameOf(w)}'s input box isn't on its screen now`);
         return false;
       }
       const draft = submit && !!box?.text;
@@ -567,5 +575,9 @@ class AutoFix {
 export function messageOf(p: NonNullable<Watch["pending"]>): string {
   return `${p.head}\n\n${p.parts.map((x, i) => `${i + 1}. ${x}`).join("\n\n")}\n\nPlease fix ${p.parts.length > 1 ? "these" : "this"} on the branch and push. Don't merge.`;
 }
+
+/** Why AutoFix can't be turned on where no agent runs, and what is asked when it isn't clear which. */
+export const NO_PANE = `No ${ANY_AGENT} pane in this session: start one in one of its panes (it is found by its process or its status), then turn AutoFix on.`;
+export const WHICH_PANE = "Which conversation works on this PR? AutoFix sends only there:";
 
 export const autofix = new AutoFix();

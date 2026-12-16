@@ -5,11 +5,12 @@ Rex4Windows is MIT-licensed (see [LICENSE](LICENSE)). It bundles or derives from
 ## Simple Icons
 
 The OS and program marks in `src/lib/ui/brands.ts` (Apple, Linux, Ubuntu, Debian, Arch Linux,
-Fedora, FreeBSD and other distributions; Claude, Google Gemini, GitHub Copilot, Cursor, Ollama;
+Fedora, FreeBSD and other distributions; Claude, OpenAI (for Codex), Google Gemini, GitHub Copilot, Cursor, Ollama;
 GNU Bash, Zsh, Nushell, Vim, Neovim, GNU Emacs, Python, Node.js, Deno, Bun, Docker, Git, htop,
 tmux, Rust, Go) are SVG paths from [Simple Icons](https://simpleicons.org), released under
 [CC0 1.0 Universal](https://github.com/simple-icons/simple-icons/blob/develop/LICENSE.md).
-`scripts/gen-brand-icons.mjs` regenerates the file from the `simple-icons` package.
+`scripts/gen-brand-icons.mjs` regenerates the file from the `simple-icons` package; the OpenAI mark,
+no longer in it, is the one simple-icons 9.21.0 had.
 
 The marks are trademarks of their respective owners. They are shown only to identify the
 operating system of a server or the program running in a terminal; their use does not imply

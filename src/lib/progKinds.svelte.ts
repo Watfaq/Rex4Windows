@@ -1,7 +1,8 @@
 // Icons for what runs where: a block's program (its foreground process, or
-// the app that reported a status), a session's (its agent if one runs, else
-// its first recognizable program) and a server's OS. See ui/kinds.ts.
+// the app that reported a status), a tab's and a server's OS. A session has none of its own:
+// each of its tabs may run another agent. See ui/kinds.ts.
 import { procs, progName } from "./procinfo.svelte";
+import type { Win } from "./rex";
 import { status } from "./status.svelte";
 import { osKind, progKind, type Kind } from "./ui/kinds";
 import { resources } from "./usage/resources.svelte";
@@ -36,19 +37,13 @@ export function blockKind(server: string, session: string, block: string): Kind 
   return progKind(progName(fg), app, `${fg?.script ?? ""} ${fg?.path ?? ""}`);
 }
 
-const isAgent = (k: Kind) => ["claude", "gemini", "copilot", "cursor"].includes(k.brand ?? "") || k.glyph === "prog-codex" || k.glyph === "prog-agent";
+export const isAgent = (k: Kind) => ["claude", "codex", "gemini", "copilot", "cursor"].includes(k.brand ?? "") || k.glyph === "prog-agent";
 
-export function sessionKind(server: string, session: string): Kind {
-  const prefix = `${server}|${session}|`;
-  let best: Kind | null = null;
-  // Also panes only known by the status their program reported.
-  for (const key of new Set([...Object.keys(procs.info), ...Object.keys(status.apps)])) {
-    if (!key.startsWith(prefix)) continue;
-    const k = blockKind(server, session, key.slice(prefix.length));
-    if (isAgent(k)) return k;
-    if (!best && k.glyph !== "terminal") best = k;
-  }
-  return best ?? progKind("");
+/** A tab's icon: what its focused pane runs, or the agent in another of its panes when that one runs none. */
+export function windowKind(server: string, session: string, w: Win): Kind {
+  const blocks = w.layers.flatMap((l) => l.blocks ?? []).map((b) => b.block_id);
+  const own = blockKind(server, session, w.focused_block_id ?? blocks[0] ?? "");
+  return isAgent(own) ? own : (blocks.map((b) => blockKind(server, session, b)).find(isAgent) ?? own);
 }
 
 /** README demo only: servers shown as another OS (they are all throwaway Windows servers). */

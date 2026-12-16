@@ -11,6 +11,7 @@
 //! from `REX4W_CLAUDE_HOME`, never the user's own.
 
 pub mod claude;
+pub mod codex;
 pub mod pricing;
 pub mod remote;
 pub mod statusline;
@@ -63,8 +64,10 @@ pub fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// `REX4W_AUTOTEST_USAGE=real`: a hidden start (x-boot) reads the real machines' usage, to compare
+/// what it shows with their files. Reading changes nothing there.
 fn autotest() -> bool {
-    std::env::var_os("REX4W_AUTOTEST").is_some()
+    std::env::var_os("REX4W_AUTOTEST").is_some() && std::env::var_os("REX4W_AUTOTEST_USAGE").is_none_or(|v| v != "real")
 }
 
 #[derive(Default)]
@@ -73,6 +76,7 @@ struct Shared {
     local_prev: Mutex<sysres::LocalPrev>,
     remote_prev: Mutex<HashMap<String, remote::RemotePrev>>,
     stores: Mutex<HashMap<String, Arc<tokio::sync::Mutex<claude::Store>>>>,
+    codex: Mutex<HashMap<String, Arc<tokio::sync::Mutex<codex::Cache>>>>,
 }
 
 fn shared() -> &'static Shared {
@@ -348,6 +352,23 @@ pub async fn usage_claude_account(servers: Vec<String>, now_ms: Option<i64>, day
     }
     let refs: Vec<(String, &claude::Store)> = guards.iter().map(|(id, g)| (id.clone(), &**g)).collect();
     Ok(claude::account_summary(&refs, now, day_start_ms))
+}
+
+/// Codex's official use of the plan's limits on a server: the newest reading in its session files.
+#[tauri::command]
+pub async fn usage_codex(state: State<'_, AppState>, server: String, now_ms: Option<i64>, day_start_ms: i64) -> CmdResult<codex::Host> {
+    let now = now_ms.unwrap_or_else(self::now_ms);
+    let slot = shared().codex.lock().unwrap().entry(server.clone()).or_default().clone();
+    let mut cache = slot.lock_owned().await;
+    match host(&state, &server)? {
+        Host::Local => tauri::async_runtime::spawn_blocking(move || codex::local_home().map(|h| codex::read_local(&h, &mut cache, day_start_ms, now)).unwrap_or_default())
+            .await
+            .map_err(|e| e.to_string()),
+        Host::Shell(spawn, _) => {
+            let out = run_shell(&server, spawn.as_ref(), &codex::remote_script(&cache, day_start_ms), Duration::from_secs(40)).await?;
+            Ok(codex::parse_remote(&String::from_utf8_lossy(&out), &mut cache, day_start_ms, now))
+        }
+    }
 }
 
 /// The WSL distros running now (one is never started for this), as `usage_claude` takes them.

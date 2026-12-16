@@ -3,12 +3,17 @@
 // programs its resume rules start again. So this app keeps, per server, what
 // each session looked like: its tabs (windows) with their names, their splits
 // and ratios, and in each pane its folder (WSL: distro and Linux folder) and
-// the Claude Code conversation it ran. When the server comes back as a new
+// the agent's conversation it ran (by the agent's own records: agentAt.ts). When the server comes back as a new
 // instance with sessions that lost their tabs (or are gone), a notice offers
 // to restore them (or it is done at once with the setting): the tabs are made
-// again in the same sessions, shells start in the same folders, and Claude
-// Code panes run `claude --resume <id>` in the folder its conversation is
-// kept under. Nothing is restored into a session that still has tabs.
+// again in the same sessions, shells start in the same folders, and agents'
+// panes run `claude --resume <id>` in the folder the conversation is kept
+// under, `codex resume <id>` in the one it worked in. A Codex whose
+// conversation wasn't known gets `codex resume --last` in its folder (Codex
+// picks the latest there); a second one in the same folder `codex resume`,
+// its list of that folder's conversations.
+// Nothing is restored into a session that still has tabs.
+import { AGENTS, type AgentId } from "./agents";
 import { rex, type LayoutNode, type View } from "./rex";
 import { claude } from "./usage/claude.svelte";
 import { pwdPath, procs } from "./procinfo.svelte";
@@ -17,7 +22,12 @@ import { wslDistroOf, wsl } from "./progKinds.svelte";
 import { notify } from "./notify.svelte";
 import { settings } from "./settings.svelte";
 
-export type Pane = { block?: string; label?: string; wsl?: string; cwd?: string; claude?: { id: string; dir: string } };
+export type Pane = { block?: string; label?: string; wsl?: string; cwd?: string; agent?: PaneAgent } & OldPane;
+/** The agent in a pane, its conversation and the folder to go on with it in, as far as they are known. */
+export type PaneAgent = { kind: AgentId; id?: string; dir?: string };
+/** Snapshots of earlier versions. */
+type OldPane = { claude?: { id: string; dir: string }; codex?: boolean };
+export const agentOfPane = (p: Pane): PaneAgent | undefined => p.agent ?? (p.claude ? { kind: "claude", ...p.claude } : p.codex ? { kind: "codex" } : undefined);
 export type SNode = { split: { direction: string; ratio: number; before: SNode; after: SNode } } | { pane: Pane };
 export type SWindow = { label?: string; layout: SNode };
 export type SSession = { id: string; label: string; windows: SWindow[] };
@@ -77,6 +87,13 @@ export function resumeDir(file: string, candidates: (string | undefined)[]): str
   return all.find((d) => claudeFolder(d) === folder) ?? candidates.find(Boolean);
 }
 
+/** "2 Claude Code conversations", "1 Codex conversation", "3 agent conversations"; "" for none. */
+export function conversations(kinds: AgentId[]): string {
+  const n = kinds.length;
+  if (!n) return "";
+  return `${n} ${new Set(kinds).size > 1 ? "agent" : AGENTS[kinds[0]].name} ${n === 1 ? "conversation" : "conversations"}`;
+}
+
 const isDefaultWindowLabel = (l?: string) => !l || /^Window [0-9a-f]{8}$/.test(l);
 
 export function toLayout(n: SNode): unknown {
@@ -85,7 +102,8 @@ export function toLayout(n: SNode): unknown {
     return { split: { direction: s.direction, ratio: Math.min(0.95, Math.max(0.05, s.ratio || 0.5)), before: toLayout(s.before), after: toLayout(s.after) } };
   }
   const p = n.pane;
-  const options = p.wsl ? { shell: "none", command: ["wsl.exe", "-d", p.wsl, "--cd", p.claude?.dir ?? p.cwd ?? "~"], wslDistro: p.wsl } : p.claude?.dir || p.cwd ? { cwd: p.claude?.dir ?? p.cwd } : {};
+  const dir = agentOfPane(p)?.dir ?? p.cwd;
+  const options = p.wsl ? { shell: "none", command: ["wsl.exe", "-d", p.wsl, "--cd", dir ?? "~"], wslDistro: p.wsl } : dir ? { cwd: dir } : {};
   return { block: { flavor: SHELL, options, ...(p.label ? { label: p.label } : {}) } };
 }
 
@@ -156,16 +174,18 @@ class RestoreStore {
     if (label && !PANE_DEFAULT.test(label) && !/^Block [0-9a-f]{8}$/.test(label)) p.label = label;
     if (isWsl) p.wsl = wslDistroOf(block) ?? wsl.distros.find((d) => !/^docker-desktop/i.test(d)) ?? "Debian";
     if (cwd && (!isWsl || cwd.startsWith("/"))) p.cwd = cwd;
-    // The conversation: matched by the title Claude Code sets, among the transcripts of the pane's
-    // folder, read where the folder is (inside WSL for a WSL pane). This PC's usage scan only knows
-    // Windows transcripts, so it is asked only for a pane that isn't WSL.
+    // The conversation, read where the agent runs (inside WSL for a WSL pane). This PC's usage scan
+    // only knows Windows transcripts, so it is asked only for a pane that isn't WSL.
     procs.ensure(server, session, block);
     for (let i = 0; i < 30 && !procs.get(server, session, block)?.fg; i++) await new Promise((r) => setTimeout(r, 100));
     const conv = await prs.conversation(server, session, block).catch(() => null);
-    if (conv) p.claude = { id: conv.id, dir: isWsl ? (p.cwd ?? conv.dir) : conv.dir };
-    else if (!isWsl) {
-      const us = claude.pane(server, session, block);
-      if (us) p.claude = { id: us.id, dir: resumeDir(us.file, [cwd, us.cwd]) ?? us.cwd };
+    const kind = conv?.agent.id ?? prs.agentOf(server, session, block)?.id;
+    if (kind === "codex") p.agent = { kind, id: conv?.id, dir: conv?.cwd ?? p.cwd };
+    else {
+      const us = isWsl ? null : conv ? claude.sessionsOf(server).find((s) => s.id === conv.id) : claude.pane(server, session, block);
+      const id = conv?.id ?? us?.id;
+      const kept = us && (resumeDir(us.file, [cwd, us.cwd]) ?? us.cwd);
+      if (id) p.agent = { kind: "claude", id, dir: (isWsl ? p.cwd : undefined) ?? conv?.dir ?? kept ?? p.cwd };
     }
     return p;
   }
@@ -284,8 +304,9 @@ class RestoreStore {
       return;
     }
     const tabs = out.reduce((n, s) => n + s.windows.length, 0);
-    const cl = out.reduce((n, s) => n + s.windows.reduce((m, w) => m + panesOf(w.layout).filter((p) => p.claude).length, 0), 0);
-    notify(`${out.map((s) => s.label).join(", ")}: ${tabs} ${tabs === 1 ? "tab" : "tabs"}${cl ? `, ${cl} Claude Code ${cl === 1 ? "conversation" : "conversations"}` : ""}.`, "info", {
+    const all = out.flatMap((s) => s.windows.flatMap((w) => panesOf(w.layout)));
+    const cl = conversations(all.flatMap((p) => agentOfPane(p)?.kind ?? []));
+    notify(`${out.map((s) => s.label).join(", ")}: ${tabs} ${tabs === 1 ? "tab" : "tabs"}${cl ? `, ${cl}` : ""}.`, "info", {
       title: `Restore ${out.length} ${out.length === 1 ? "session" : "sessions"} from before the restart?`,
       key: `restore:${server}`,
       timeout: 0,
@@ -315,7 +336,9 @@ class RestoreStore {
     const done: string[] = [];
     // What this restore made, for Undo.
     const made: { session: string; window?: string; created?: boolean }[] = [];
-    const typed: { session: string; block: string; text: string }[] = [];
+    const typed: { session: string; block: string; text: string; kind: AgentId }[] = [];
+    /** Folders where a pane goes on with the latest conversation already. */
+    const latest = new Set<string>();
     try {
       for (const s of list) {
         let sid = s.id;
@@ -346,7 +369,13 @@ class RestoreStore {
             await rex.call(server, "session.move_window", { session_id: sid, window_id: r.window_id, before_window_id: before }).catch(() => {});
           panesOf(w.layout).forEach((p, i) => {
             const b = r.block_ids[i];
-            if (b && p.claude) typed.push({ session: sid, block: b, text: `${(window as any).__rexResumeCmd ?? "claude --resume"} ${p.claude.id}\r` });
+            const a = agentOfPane(p);
+            if (!b || !a) return;
+            const dir = `${a.kind}|${p.wsl ?? ""}|${a.dir ?? p.cwd ?? ""}`;
+            const cmd = a.id ? AGENTS[a.kind].resume(a.id) : AGENTS[a.kind].resumeLatest?.(latest.has(dir));
+            if (!a.id) latest.add(dir);
+            // In self-tests: not run, only printed.
+            if (cmd) typed.push({ session: sid, block: b, text: `${(window as any).__rexResumeCmd ?? ""}${cmd}\r`, kind: a.kind });
           });
         }
         done.push(sid);
@@ -358,8 +387,9 @@ class RestoreStore {
         await rex.call(server, "com.superlogical.terminal.write", { session_id: t.session, block_id: t.block, args: { data: t.text } }).catch((e) => this.errors.push(`${e}`));
       delete this.pending[server];
       const tabs = made.filter((m) => m.window).length + list.filter((s) => !s.exists).reduce((n, s) => n + s.windows.length, 0);
+      const resumed = conversations(typed.map((t) => t.kind));
       if (tabs)
-        notify(`Restored ${tabs} ${tabs === 1 ? "tab" : "tabs"} from before the restart${typed.length ? `, ${typed.length} Claude Code ${typed.length === 1 ? "conversation" : "conversations"} resumed` : ""}.`, "success", {
+        notify(`Restored ${tabs} ${tabs === 1 ? "tab" : "tabs"} from before the restart${resumed ? `, ${resumed} resumed` : ""}.`, "success", {
           key: `restore:${server}`,
           timeout: 10_000,
           action: { label: "Undo", run: () => this.undo(server, made) },

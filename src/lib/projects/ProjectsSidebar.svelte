@@ -11,10 +11,11 @@
   import KindIcon from "$lib/ui/KindIcon.svelte";
   import IconButton from "$lib/ui/IconButton.svelte";
   import Icon from "$lib/ui/Icon.svelte";
+  import NewMenu, { type NewWhere } from "../ui/NewMenu.svelte";
   import Menu from "$lib/ui/Menu.svelte";
   import ProgDot from "$lib/StatusDot.svelte";
   import EditableLabel from "$lib/EditableLabel.svelte";
-  import { serverKind } from "$lib/progKinds.svelte";
+  import { serverKind, windowKind } from "$lib/progKinds.svelte";
   import { osKind, type Kind } from "$lib/ui/kinds";
   import { settings, setSetting } from "$lib/settings.svelte";
   import { wslFromUnc } from "./paths";
@@ -39,7 +40,7 @@
     onreveal: (host: ProjectHost) => unknown;
     /** One more session in the project's folder. */
     /** mode: "auto" (a worktree if the setting says so), "main" (the main checkout) or "worktree". */
-    onnewsession?: (project: Project, host: ProjectHost, mode?: "auto" | "main" | "worktree" | "quick", program?: "terminal" | "claude") => unknown;
+    onnewsession?: (project: Project, host: ProjectHost, mode?: "auto" | "main" | "worktree" | "quick", program?: "terminal" | "claude" | "codex") => unknown;
     /** project id → what is being made for it ("Making worktree…"), shown as a row until it's there. */
     pending?: Record<string, string>;
     /** Open a session and show one of its tabs. */
@@ -71,14 +72,12 @@
   }
 
   let menu = $state<string | null>(null);
-  /** The + on a project: a small menu, worktree or main checkout, Terminal or Claude. */
+  /** The + on a project: a small menu, worktree or main checkout, Terminal, Claude or Codex. */
   let newMenu = $state<string | null>(null);
-  const NEW_KINDS = [
-    { kind: "worktree:terminal", label: "New worktree · Terminal", icon: "branch" },
-    { kind: "worktree:claude", label: "New worktree · Claude", icon: "prog-agent" },
-    { kind: "main:terminal", label: "Main checkout · Terminal", icon: "terminal" },
-    { kind: "main:claude", label: "Main checkout · Claude", icon: "prog-agent" },
-  ] as const;
+  const NEW_PLACES: NewWhere[] = [
+    { value: "worktree", label: "New worktree", icon: "branch" },
+    { value: "main", label: "Main checkout", icon: "folder" },
+  ];
   let sortMenu = $state(false);
   let renaming = $state<string | null>(null);
 
@@ -249,6 +248,7 @@
   {@const key = `${server}|${w.window_id}`}
   {@const ws = v.windows ?? []}
   {@const at = ws.findIndex((x) => x.window_id === w.window_id)}
+  {@const kind = windowKind(server, s.session_id, w)}
   <li class="mw">
     {#if tabRenaming === key}
       <EditableLabel value={w.label && !/^Window [0-9a-f]{8}$/.test(w.label) ? w.label : ""} editing={true} ondone={() => (tabRenaming = null)} onsave={(label) => tabCall(server, s, "session.set_window_label", { window_id: w.window_id, label })} />
@@ -267,7 +267,7 @@
         onclick={() => ontab?.(server, s, w.window_id)}
         onauxclick={(e) => e.button === 1 && (e.preventDefault(), closeTabRow(server, s, w.window_id))}
         oncontextmenu={(e) => (e.preventDefault(), e.stopPropagation(), (tabMenu = key))}
-        ondblclick={() => (tabRenaming = key)}><Icon name={tabOrigin.isAgent(server, w) ? "prog-agent" : "terminal"} size={12} /><span class="sl">{tabLabel(server, s.session_id, v, i)}</span>{#if stuck.anyIn(server, s.session_id, blocksOf(w))}<span class="stuck" data-stuck title="Says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.of(server, s.session_id, blocksOf(w))} /></button
+        ondblclick={() => (tabRenaming = key)}>{#if tabOrigin.isAgent(server, w) && kind.glyph === "terminal"}<Icon name="prog-agent" size={12} />{:else}<KindIcon {kind} size={12} />{/if}<span class="sl">{tabLabel(server, s.session_id, v, i)}</span>{#if stuck.anyIn(server, s.session_id, blocksOf(w))}<span class="stuck" data-stuck title="Says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.of(server, s.session_id, blocksOf(w))} /></button
       >
     {/if}
     {#if tabMenu === key}
@@ -366,7 +366,7 @@
               class:shown={open || r.hosts.some((x) => x.all.some((s) => isCurrent(x.h.server, s)))}
               role="button"
               tabindex="-1"
-              title="New session: in a worktree of its own or the main checkout, with a terminal or Claude"
+              title="New session: in a worktree of its own or the main checkout, with a terminal, Claude or Codex"
               data-new-session
               onpointerdown={(e) => e.stopPropagation()}
               onclick={(e) => {
@@ -401,22 +401,17 @@
           label="Project"
         />
         {#if onnewsession && main}
-          <Menu
-            items={NEW_KINDS.map((k) => ({
-              label: k.label,
-              icon: k.icon,
-              checked: settings["projects.newKind"] === k.kind,
-              run: () => {
-                setSetting("projects.newKind", k.kind);
-                const [where, prog] = k.kind.split(":") as ["worktree" | "main", "terminal" | "claude"];
-                onnewsession(r.p, main, where === "worktree" ? "quick" : "main", prog);
-              },
-            }))}
+          <NewMenu
             open={newMenu === r.p.id}
             onclose={() => (newMenu = null)}
-            initial={Math.max(0, NEW_KINDS.findIndex((k) => k.kind === settings["projects.newKind"]))}
-            align="right"
             label="New session"
+            places={NEW_PLACES}
+            last={settings["projects.newKind"]}
+            align="right"
+            onpick={(where, prog) => {
+              setSetting("projects.newKind", `${where}:${prog}`);
+              onnewsession(r.p, main, where === "worktree" ? "quick" : "main", prog);
+            }}
           />
         {/if}
       {/if}

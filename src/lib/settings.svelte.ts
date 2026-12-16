@@ -68,9 +68,9 @@ export type Settings = {
   /** AutoFix on by itself for the user's own open PRs whose Claude Code pane is clear (the one that
    * created it or is on its branch); others ask in the PR view. Each PR can still be turned off. */
   "autofix.auto": boolean;
-  /** The + on a project: what was picked last ("worktree" | "main", "terminal" | "claude"). */
+  /** The + on a project: what was picked last ("worktree" | "main", "terminal" | "claude" | "codex"). */
   "projects.newKind": string;
-  /** The new-tab menu: what was picked last ("here" | "worktree", "terminal" | "claude"). */
+  /** The new-tab menu: what was picked last ("here" | "worktree", "terminal" | "claude" | "codex"). */
   "tabs.newKind": string;
   /** Reopen the last session on start. */
   "startup.restoreSession": boolean;

@@ -1,5 +1,5 @@
 // Send one message to many panes: this session, every session of this server, or every
-// connected server. Claude Code panes only (the default; known the way AutoFix knows them:
+// connected server. Coding agent panes only (Claude Code and Codex, the default; known the way AutoFix knows them:
 // the program in the pane, or the app its status reports, so idle ones in WSL and over ssh
 // too) or every terminal pane. The panes are listed first and each can be left out; the
 // message goes as text and Enter (as AutoFix sends it). A Claude Code in the middle of a turn
@@ -8,12 +8,13 @@
 // turn is interrupted with Esc first; a question is never answered that way.
 // Where the user has unsent text in the input box nothing is sent: it would go along with it.
 import { sendMessage } from "./termText";
-import { pasteAndEnter } from "./claudeSend";
-import { claudeTurn, hasDraft, DRAFT } from "./claudeReady";
+import { pasteAndEnter } from "./agentSend";
+import { agentTurn, hasDraft, DRAFT } from "./agentReady";
 import { toRexKey } from "./keys";
 import { rex } from "./rex";
 import { status, STATE_TEXT, type ProgState } from "./status.svelte";
 import { procs } from "./procinfo.svelte";
+import type { Agent } from "./agents";
 import { prs } from "./pr.svelte";
 import { notify } from "./notify.svelte";
 
@@ -27,7 +28,9 @@ export type Target = {
   sessionLabel: string;
   block: string;
   pane: string;
+  /** A coding agent with an input box runs there (Claude Code or Codex: `agent`). */
   claude: boolean;
+  agent?: Agent | null;
   state: ProgState;
   /** Claude Code can take a message though its background tasks still run. */
   background?: boolean;
@@ -38,14 +41,14 @@ export type Target = {
   why?: string;
 };
 
-export const DEFAULT_MESSAGE = "Please re-read your memory/CLAUDE.md files now; they were just updated.";
+export const DEFAULT_MESSAGE = "Please re-read your memory and instruction files (CLAUDE.md, AGENTS.md) now; they were just updated.";
 
 const key = (t: { server: string; session: string; block: string }) => `${t.server}|${t.session}|${t.block}`;
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
-/** Whether a pane can take a message now; a terminal that isn't Claude Code always can. */
+/** Whether a pane can take a message now; a terminal without an agent always can. */
 async function look(t: Target) {
-  if (t.claude && prs.isClaude(t.server, t.session, t.block)) return claudeTurn(t);
+  if (t.claude && prs.agentOf(t.server, t.session, t.block)) return agentTurn(t);
   await status.loadBlock(t.server, t.session, t.block);
   return "ready" as const;
 }
@@ -81,7 +84,8 @@ class Announce {
     // The programs in the panes, read once (a moment for each).
     for (let i = 0; i < 30 && found.some((t) => procs.get(t.server, t.session, t.block)?.fg === undefined); i++) await sleep(100);
     for (const t of found) {
-      t.claude = prs.isClaude(t.server, t.session, t.block);
+      t.agent = prs.agentOf(t.server, t.session, t.block);
+      t.claude = !!t.agent;
       t.state = status.get(t.server, t.session, t.block)?.state ?? "idle";
     }
     await Promise.all(
@@ -104,7 +108,7 @@ class Announce {
   private async deliver(t: Target, text: string): Promise<Result> {
     const r = await rex.call<{ blocks: { block_id: string }[] }>(t.server, "session.list_blocks", { session_id: t.session }).catch(() => null);
     if (!r?.blocks?.some((b) => b.block_id === t.block)) return this.fail(t, "the pane is gone");
-    if (t.claude && !prs.isClaude(t.server, t.session, t.block)) return this.fail(t, "Claude Code isn't running there any more");
+    if (t.claude && prs.agentOf(t.server, t.session, t.block)?.id !== t.agent?.id) return this.fail(t, `${t.agent?.name ?? "The agent"} isn't running there any more`);
     try {
       if (t.claude) {
         if (await hasDraft(t)) return this.skip(t);

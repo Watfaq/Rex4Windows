@@ -1,7 +1,7 @@
 pub mod agent;
 pub mod appwin;
 pub mod childjob;
-pub mod claude_at;
+pub mod agents;
 mod webcrash;
 pub mod clip;
 pub mod discovery;
@@ -521,6 +521,7 @@ pub fn run() {
             tools::rex_forward_kill,
             tools::rex_copy,
             tools::rex_server_start,
+            tools::rex_powershell,
             workspace::rex_templates_load,
             workspace::rex_templates_save,
             workspace::rex_download_dir,
@@ -541,9 +542,9 @@ pub fn run() {
             git::rex_git_diff,
             git::rex_pr_info,
             git::rex_gh_login,
-            git::rex_claude_prs,
-            claude_at::rex_claude_at,
-            claude_at::rex_user_idle,
+            agents::prs::rex_agent_prs,
+            agents::at::rex_agent_at,
+            agents::at::rex_user_idle,
             git::rex_pr_detail,
             git::rex_pr_diff,
             git::rex_pr_act,
@@ -552,12 +553,15 @@ pub fn run() {
             git::rex_pr_check_log,
             files::rex_file_read,
             files::rex_file_write,
+            files::rex_file_fetch,
+            files::rex_open_local,
             usage::usage_resources,
             usage::usage_claude,
             usage::usage_wsl,
             usage::statusline::usage_statusline,
             usage::statusline::usage_statusline_set,
             usage::usage_claude_account,
+            usage::usage_codex,
             agent::agent_local_env,
             agent::agent_forward,
             agent::agent_forward_stop,

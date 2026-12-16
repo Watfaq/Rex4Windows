@@ -1,22 +1,30 @@
 <script lang="ts">
-  // One Claude account's quota in the sidebar, above the bottom bar: how much of
-  // the 5-hour and the weekly window is used and when each resets, the official
-  // numbers as Claude Code was told them (claude.officialOf). The quota is the
-  // account's, so this is shown once, not under each server. Hover or click for the detail.
+  // The agents' quotas in the sidebar, above the bottom bar, in one box: Claude's 5-hour and weekly
+  // windows (the official numbers as Claude Code was told them, claude.officialOf) and, with
+  // `codex`, Codex's plan windows (codex.svelte.ts). Each line has its agent's mark. The quotas
+  // are the accounts', so this is shown once, not under each server. Hover or click for the
+  // detail of both in one card.
   import { tick } from "svelte";
   import Icon from "../ui/Icon.svelte";
+  import KindIcon from "../ui/KindIcon.svelte";
   import ClaudeWindows from "./ClaudeWindows.svelte";
+  import CodexWindows from "./CodexWindows.svelte";
   import { popover } from "../ui/popover.svelte";
   import { claude, type AccountUsage } from "./claude.svelte";
+  import { codex as codexStore, NO_5H, planName, weeklyOnly, windowName } from "./codex.svelte";
   import { ago, countdown } from "./format";
 
-  type Props = { acc: AccountUsage; label: (id: string) => string; ondashboard?: () => void };
-  let { acc, label, ondashboard }: Props = $props();
+  type Props = { acc: AccountUsage | null; codex?: boolean; label: (id: string) => string; ondashboard?: () => void };
+  let { acc, codex = false, label, ondashboard }: Props = $props();
 
+  const CLAUDE = { brand: "claude", title: "Claude Code" };
+  const CODEX = { brand: "codex", title: "Codex" };
   const now = $derived(claude.now);
-  const official = $derived(claude.officialOf(acc));
+  const official = $derived(acc ? claude.officialOf(acc) : []);
   const read = $derived(Math.max(0, ...official.map((o) => o.at)));
   const old = $derived(now - read > 10 * 60e3);
+  const cx = $derived(codex ? codexStore.newest : null);
+  const cxOld = $derived(!!cx && now - cx.r.at > 10 * 60e3);
   let open = $state(false);
   let root = $state<HTMLElement>();
   let card = $state<HTMLElement>();
@@ -54,40 +62,79 @@
     enterT = null;
     if (open && !leaveT) leaveT = setTimeout(() => ((leaveT = null), (open = false)), 260);
   }
+  const tip = $derived(
+    [
+      acc ? `Claude account${acc.account?.email ? ` ${acc.account.email}` : ""}: official usage${read ? `, updated ${ago(now - read)}` : " not known yet"}` : "",
+      cx ? `Codex (${planName(cx.r.plan)}): official usage, updated ${ago(now - cx.r.at)}${weeklyOnly(cx.r) ? `\n${NO_5H}` : ""}` : "",
+    ]
+      .filter(Boolean)
+      .join("\n"),
+  );
 </script>
 
+{#if acc || cx}
 <!-- svelte-ignore a11y_no_static_element_interactions -->
-<div class="am" bind:this={root} onmouseenter={enter} onmouseleave={leave} data-account-meter={acc.account?.uuid ?? ""}>
-  <button class="line" class:open aria-expanded={open} aria-label="Claude usage" onclick={() => (open ? (open = false) : show())}
-    title="Claude account{acc.account?.email ? ` ${acc.account.email}` : ''}: official usage{read ? `, updated ${ago(now - read)}` : ' not known yet'}">
-    {#each [{ key: "5h", name: "5h" }, { key: "weekly", name: "Week" }] as w, i (w.key)}
-      {@const o = official.find((x) => x.kind === w.key)}
-      {#if o || !i}
-        <span class="r" class:w={i > 0}>
-          {#if !i}<Icon name="spark" size={12} />{/if}
-          <span class="k">{w.name}</span>
-          {#if o && !o.over}
-            <span class="c" data-line-pct={o.pct}>{Math.round(o.pct)}%</span>
+<div class="am" bind:this={root} onmouseenter={enter} onmouseleave={leave} data-account-meter={acc?.account?.uuid ?? ""}>
+  <button class="line" class:open aria-expanded={open} aria-label="Usage" onclick={() => (open ? (open = false) : show())} title={tip}>
+    {#if acc}
+      {#each [{ key: "5h", name: "5h" }, { key: "weekly", name: "Week" }] as w, i (w.key)}
+        {@const o = official.find((x) => x.kind === w.key)}
+        {#if o || !i}
+          <span class="r claude" class:w={i > 0}>
+            {#if !i}<KindIcon kind={CLAUDE} size={12} />{/if}
+            <span class="k">{w.name}</span>
+            {#if o && !o.over}
+              <span class="c" data-line-pct={o.pct}>{Math.round(o.pct)}%</span>
+              <span class="grow"></span>
+              <span class="t">resets <b>{countdown(o.end - now)}</b></span>
+            {:else}
+              <span class="grow"></span><span class="t">{o ? "new window" : "not known yet"}</span>
+            {/if}
+          </span>
+        {/if}
+      {/each}
+      {#if read && old}<span class="r w"><span class="t" data-line-old>updated {ago(now - read)}</span></span>{/if}
+    {/if}
+    {#if cx}
+      {#if acc}<span class="div"></span>{/if}
+      {#each cx.r.windows as w, i (i)}
+        {@const over = w.resets_at !== null && w.resets_at <= now}
+        <span class="r codex" class:w={i > 0} data-codex-line={w.window_minutes}>
+          {#if !i}<KindIcon kind={CODEX} size={12} />{/if}
+          <span class="k">{windowName(w.window_minutes)}</span>
+          {#if !over}
+            <span class="c" data-codex-pct={w.used_percent}>{Math.round(w.used_percent)}%</span>
             <span class="grow"></span>
-            <span class="t">resets <b>{countdown(o.end - now)}</b></span>
+            {#if w.resets_at !== null}<span class="t">resets <b>{countdown(w.resets_at - now)}</b></span>{/if}
           {:else}
-            <span class="grow"></span><span class="t">{o ? "new window" : "not known yet"}</span>
+            <span class="grow"></span><span class="t">new window</span>
           {/if}
         </span>
-      {/if}
-    {/each}
-    {#if read && old}<span class="r w"><span class="t" data-line-old>updated {ago(now - read)}</span></span>{/if}
+      {/each}
+      {#if cxOld}<span class="r w"><span class="t" data-codex-old>updated {ago(now - cx.r.at)}</span></span>{/if}
+    {/if}
   </button>
   {#if open}
     <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-    <div class="card" role="dialog" aria-label="Claude usage" bind:this={card} style="left:{pos.left}px;top:{pos.top}px" data-account-card>
-      <header>
-        <Icon name="spark" size={14} />
-        <strong>Claude Code</strong>
-        <span class="grow"></span>
-        <span class="os">account-wide</span>
-      </header>
-      <section><ClaudeWindows acc={acc} compact {label} /></section>
+    <div class="card" role="dialog" aria-label="Usage" bind:this={card} style="left:{pos.left}px;top:{pos.top}px" data-account-card>
+      {#if acc}
+        <header>
+          <KindIcon kind={CLAUDE} size={14} />
+          <strong>Claude Code</strong>
+          <span class="grow"></span>
+          <span class="os">account-wide</span>
+        </header>
+        <section><ClaudeWindows acc={acc} compact {label} /></section>
+      {/if}
+      {#if cx}
+        <header class:next={!!acc} data-codex-card>
+          <KindIcon kind={CODEX} size={14} />
+          <strong>Codex</strong>
+          <span class="grow"></span>
+          <span class="os">plan-wide</span>
+        </header>
+        <section><CodexWindows {label} /></section>
+      {/if}
       <footer>
         <span></span>
         <span class="grow"></span>
@@ -96,6 +143,7 @@
     </div>
   {/if}
 </div>
+{/if}
 
 <style>
   .am {
@@ -112,7 +160,7 @@
     border: 1px solid var(--stroke-divider);
     border-radius: var(--r-md);
     background: transparent;
-    color: var(--meter-claude);
+    color: var(--text-2);
     font-size: 11px;
     font-variant-numeric: tabular-nums;
     text-align: left;
@@ -131,9 +179,23 @@
     white-space: nowrap;
   }
   .r.w {
-    padding-left: 14px;
+    padding-left: calc(12px + var(--sp-2));
   }
+  .r.claude .k,
+  .r.claude :global(svg) {
+    color: var(--meter-claude);
+  }
+  .r.codex .k {
+    color: var(--meter-codex);
+  }
+  .div {
+    height: 1px;
+    margin: 3px 0;
+    background: var(--stroke-divider);
+  }
+  /* One width, so the percentages of every window are in one column. */
   .k {
+    min-width: 26px;
     font-size: 10px;
     letter-spacing: 0.02em;
   }
@@ -153,6 +215,9 @@
   }
   header :global(svg) {
     color: var(--meter-claude);
+  }
+  header.next {
+    margin-top: var(--sp-2);
   }
   .card {
     position: fixed;

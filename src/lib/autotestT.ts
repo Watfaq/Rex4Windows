@@ -103,8 +103,9 @@ export async function autotestT(name: string, out: Out, c: Ctx) {
     check(r, "tool: the agent's title stays meanwhile", during.size === 1 && during.has("Fix the login bug"), [...during]);
 
     // ------------------------------------------------------ Claude's orange
-    const icon = await until(() => document.querySelector('svg.ki[data-kind="claude"]') as SVGElement | null, 8000);
+    const icon = await until(() => document.querySelector('.tab-label svg.ki[data-kind="claude"]') as SVGElement | null, 8000);
     check(r, "icon: Claude's icon in the tab", !!icon);
+    check(r, "icon: none of an agent on a session's row", !!document.querySelector("button.sess") && !document.querySelector("button.sess [data-kind=claude]"));
     const colors = [...document.querySelectorAll('svg.ki[data-kind="claude"]')].map((e) => getComputedStyle(e).color);
     check(r, "icon: orange, also in the active tab", colors.length > 0 && colors.every((x) => x === "rgb(217, 119, 87)"), colors);
 
@@ -208,10 +209,12 @@ export async function autotestT(name: string, out: Out, c: Ctx) {
       return e;
     };
     const n0 = tabs().length;
+    // The user's own last choice is loaded with the settings: never start a real agent here.
+    settings["tabs.newKind"] = "here:terminal";
     kd("N", "KeyN", { ctrl: true, shift: true });
     // A menu (current folder or a new worktree, Terminal or Claude), the last choice focused: Enter.
     const ntm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New tab"]'), 3000);
-    check(r, "ops: Ctrl+Shift+N opens the new-tab menu, Current folder · Terminal focused", !!ntm && document.activeElement?.textContent?.trim() === "Current folder · Terminal", document.activeElement?.textContent);
+    check(r, "ops: Ctrl+Shift+N opens the new-tab menu, Current folder and Terminal as last picked", !!ntm && document.activeElement?.textContent?.trim() === "Terminal" && ntm.querySelector('[data-new-where="here"]')?.getAttribute("aria-checked") === "true", document.activeElement?.textContent);
     // Enter on the focused item (a button) is its click.
     (document.activeElement as HTMLElement | null)?.click();
     check(r, "ops: Ctrl+Shift+N new tab, focused", !!(await until(() => tabs().length === n0 + 1 && at() === n0, 6000)), [tabs().length, at()]);

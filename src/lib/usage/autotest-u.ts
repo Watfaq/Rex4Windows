@@ -14,15 +14,54 @@
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { rex, leaves, type Win } from "../rex";
-import { setSetting, settingsReady, type ThemePref } from "../settings.svelte";
+import { setSetting, settings, settingsReady, type ThemePref } from "../settings.svelte";
 import { resources } from "./resources.svelte";
-import { placeName, newerUse, claude, matchPanes, type Summary, type USession } from "./claude.svelte";
+import { matchPanes, type URow } from "./sessions";
+import { placeName, newerUse, claude, type Summary, type USession } from "./claude.svelte";
 import { openSettings, ui } from "../settings.svelte";
 import { visibility } from "./poll.svelte";
 import { paneIndex } from "./panes.svelte";
 import { parseResetText, tokensOf } from "./format";
 import { procs } from "../procinfo.svelte";
-import { groupUsage, projectDir, type URow } from "./group";
+import { groupUsage, projectDir } from "./group";
+import { codex } from "./codex.svelte";
+
+const SID_X = "0199aaaa-0000-7000-8000-00000000c0de";
+/** What its 1.2M tokens in (1M of them cached) and 34K out cost: GPT-5.5 at $5, $0.50 and $30 a million. */
+const COST_X = "2.5200";
+/** Split the fake Claude pane: a stand-in codex.exe in the same folder. */
+async function fakeCodex(c: Ctx, fc: { session: string; block: string }, proj: string, bin: string) {
+  const before = new Set(leaves(c.activeWindow()!.layers[0].layout).map((b) => b.block_id));
+  await c.act("session.new_split", { anchor_id: fc.block, direction: "horizontal", side: "after", focus: false, layout: { block: { flavor: "com.superlogical.terminal.shell" } } });
+  let block = "";
+  await until(() => !!(block = leaves(c.activeWindow()!.layers[0].layout).find((b) => !before.has(b.block_id))?.block_id ?? ""), 8000, c.sleep);
+  await c.sleep(2500);
+  await rex.call("local", "com.superlogical.terminal.write", { session_id: fc.session, block_id: block, args: { data: `Set-Location '${proj}'; & '${bin.replace(/claude\.exe$/, "codex.exe")}' /t 600 /nobreak\r` } });
+  return block;
+}
+/** A Codex session file with its plan limits (Plus: 5 hours and a week), next to the Claude fixture. */
+async function writeCodex(root: string, cwd = "C:\\none", five = true) {
+  const base = root.replace(/[\\/]claude[\\/]?$/i, "");
+  const line = {
+    timestamp: new Date(NOW - 60e3).toISOString(),
+    type: "event_msg",
+    payload: {
+      type: "token_count",
+      info: { total_token_usage: { input_tokens: 1_200_000, cached_input_tokens: 1_000_000, cache_write_input_tokens: 0, output_tokens: 34_000, total_tokens: 1_234_000 } },
+      rate_limits: {
+        limit_id: "codex",
+        primary: five ? { used_percent: 62.5, window_minutes: 300, resets_at: Math.round((NOW + 2 * 3600e3) / 1000) } : { used_percent: 3, window_minutes: 10080, resets_at: Math.round((NOW + 6 * 86400e3) / 1000) },
+        secondary: five ? { used_percent: 17, window_minutes: 10080, resets_at: Math.round((NOW + 5 * 86400e3) / 1000) } : null,
+        plan_type: five ? "plus" : "pro",
+        rate_limit_reached_type: null,
+      },
+    },
+  };
+  const meta = { timestamp: line.timestamp, type: "session_meta", payload: { id: SID_X, cwd, originator: "codex-tui", source: "cli" } };
+  const turn = { timestamp: line.timestamp, type: "turn_context", payload: { cwd, model: "gpt-5.5" } };
+  await invoke("rex_write_text_file", { path: `${base}\\codex\\sessions\\2026\\12\\07\\rollout-2026-12-07T15-00-00-test.jsonl`, contents: [meta, turn, line].map((x) => JSON.stringify(x) + "\n").join("") });
+  await codex.refresh("local");
+}
 
 type Ctx = {
   newSession: (server: string, label: string) => Promise<unknown>;
@@ -169,7 +208,11 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
   report.resources = { cpu: r2?.cpu, mem_used: r2?.mem_used, mem_total: r2?.mem_total, cores: r2?.cores, history: resources.hosts.local?.cpu.length };
   ok("resources: numbers", !!r2 && r2.mem_total > 0 && r2.mem_used > 0 && r2.mem_used < r2.mem_total && r2.cores > 0 && r2.cpu! >= 0 && r2.cpu! <= 100);
   ok("resources: update", !!r1 && !!r2 && r2.at > r1.at && (resources.hosts.local?.cpu.length ?? 0) >= 3);
-  ok("sidebar meter shown", !!document.querySelector('[data-meter="local"] [data-cpu]'));
+  // A server's meter is in the Servers view; a test's window starts in Projects.
+  const view = settings["sidebar.view"];
+  settings["sidebar.view"] = "servers";
+  ok("sidebar meter shown", await until(() => !!document.querySelector('[data-meter="local"] [data-cpu]'), 4000, sleep));
+  settings["sidebar.view"] = view;
 
   // ---- 2. parse the fixture with exact numbers
   const fx = await writeFixture(root, 1);
@@ -280,8 +323,38 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
     ok("official: old numbers say since when", await until(() => /updated 25m ago/.test(document.querySelector("[data-line-old]")?.textContent ?? ""), 4000, sleep));
     claude.clock = { now: NOW, dayStart: DAY_START };
   }
+  // Codex's plan limits: in the same box as Claude's, and in the same card.
+  await writeCodex(root, fx.proj);
+  report.codex = codex.byHost.local;
+  ok("codex: read", codex.byHost.local?.main?.plan === "plus" && codex.byHost.local.main.windows.length === 2 && codex.byHost.local.main.windows[0].used_percent === 62.5);
+  ok("codex: one box with Claude's", await until(() => document.querySelectorAll("[data-account-meter]").length === 1 && document.querySelectorAll("[data-account-meter] [data-codex-line]").length === 2, 4000, sleep));
+  ok("codex: its numbers", [...document.querySelectorAll<HTMLElement>("[data-account-meter] [data-codex-line] .k, [data-account-meter] [data-codex-line] [data-codex-pct]")].map((x) => x.textContent).join() === "5h,63%,Week,17%");
+  const xb = await fakeCodex(c, fc, fx.proj, fx.bin);
+  ok("codex: pane matched to its session", await until(() => codex.pane("local", fc.session, xb)?.id === SID_X, 20000, sleep) && !claude.pane("local", fc.session, xb) && !codex.pane("local", fc.session, fc.block));
+  await c.act("session.focus_block", { block_id: xb });
+  ok("codex: pane header badge", await until(() => document.querySelector<HTMLElement>(`.panes .ph[data-block="${xb}"] [data-pane-usage="${SID_X}"][data-agent="codex"][data-cost="${COST_X}"]`)?.dataset.tokens === "1234000", 5000, sleep));
+  await c.act("session.focus_block", { block_id: fc.block });
+  settings["sidebar.view"] = "servers";
+  await sleep(1000); // A focus change closes popovers.
+  paneIndex.stale("local");
+  const meter = document.querySelector<HTMLElement>('[data-meter="local"] .line');
+  meter?.click();
+  ok("codex: in the server's card", await until(() => !!document.querySelector(`[data-usage-card="local"] [data-use-pane="${SID_X}"]`), 25000, sleep));
+  report.codexCard = { open: !!document.querySelector('[data-usage-card="local"]'), xb, panes: resources.hosts.local?.panes.map((p) => [p.block, p.cpu, p.mem]), text: document.querySelector('[data-usage-card="local"]')?.textContent };
+  meter?.click();
+  settings["sidebar.view"] = view;
+  await sleep(300);
+  // A plan with a weekly window only: said, and nothing of the old plan's 5 hours is kept.
+  await writeCodex(root, fx.proj, false);
+  ok("codex: weekly only", await until(() => [...document.querySelectorAll<HTMLElement>("[data-account-meter] [data-codex-line]")].map((x) => x.dataset.codexLine).join() === "10080", 4000, sleep));
+  document.querySelector<HTMLElement>("[data-account-meter] .line")?.click();
+  ok("codex: no 5-hour limit, said so", await until(() => !!document.querySelector("[data-account-card] [data-codex-no5h]"), 4000, sleep));
+  document.querySelector<HTMLElement>("[data-account-meter] .line")?.click();
+  await writeCodex(root, fx.proj);
+  await sleep(300);
   const line1 = document.querySelector<HTMLElement>(`[data-account-meter="${ACCOUNT}"] .line`);
   line1?.click();
+  ok("card: Codex too", await until(() => !!document.querySelector("[data-account-card] [data-codex-card]") && document.querySelectorAll("[data-account-card] [data-codex-window] [data-codex-pct]").length === 2, 4000, sleep));
   ok("card: official first, the estimate folded", await until(() => document.querySelectorAll("[data-account-card] [data-official-pct]").length === 2, 4000, sleep) && !document.querySelector("[data-account-card] [data-window]"));
   document.querySelector<HTMLElement>("[data-account-card] [data-usage-details]")?.click();
   await until(() => !!document.querySelector('[data-account-card] [data-window="5h"] [data-reset]'), 4000, sleep);
@@ -291,8 +364,12 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
   ok("card: device count", document.querySelector<HTMLElement>("[data-account-card] [data-devices]")?.dataset.devices === "2");
   line1?.click();
   await c.openDash();
+  ok("dashboard: Codex in the strip", await until(() => /Plus.*Today.*\$2\.52.*5h.*63%.*Week.*17%/s.test(document.querySelector("[data-codex-strip]")?.textContent ?? ""), 4000, sleep));
   [...document.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find((b) => b.textContent?.trim() === "Usage")?.click();
   ok("dashboard: session row with pane", await until(() => document.querySelector<HTMLElement>(`tr[data-usage-session="${SID_A}"]`)?.dataset.pane === fc.block, 8000, sleep));
+  ok("dashboard: Codex's limits", document.querySelectorAll("[data-usage-codex] [data-codex-window]").length === 2);
+  const xr = document.querySelector<HTMLElement>(`[data-usage-table="codex"] tr[data-usage-session="${SID_X}"]`);
+  ok("dashboard: Codex session row with pane", xr?.dataset.pane === xb && !!xr.querySelector(`[data-cost="${COST_X}"]`));
   ok("dashboard: account card", !!document.querySelector(`.hostcard [data-usage-account="${ACCOUNT}"]`));
   document.querySelector<HTMLElement>(".hostcard [data-usage-details]")?.click();
   await sleep(200);
@@ -319,7 +396,7 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
     let n = 0;
     const mk = (server: string, cwd: string, cost: number, pane = false): URow => ({
       server,
-      s: { id: `g${n++}`, cwd, file: "", first: 0, last: n, model: "m", totals: T(cost), today: T(0), window: T(0) },
+      s: { id: `g${n++}`, cwd, last: n, model: "m", totals: T(cost), today: T(0) },
       pane: pane ? { session: "s", block: "b" } : null,
     });
     const rows: URow[] = [];
@@ -377,6 +454,9 @@ export async function autotestU(name: string, report: Record<string, any>, c: Ct
 
   // ---- 7. polling stops while the window is hidden
   const w = getCurrentWindow();
+  // A test's window is shown without Tauri knowing (show_without_activating), and hide() does
+  // nothing to a window it thinks is hidden: show() first, still off-screen.
+  await w.show();
   await w.hide();
   await sleep(2500);
   const rt = resources.ticks;
@@ -404,16 +484,19 @@ async function shot(name: string, report: Record<string, any>, c: Ctx, root: str
   claude.clock = { now: NOW, dayStart: DAY_START };
   await invoke("rex_write_text_file", { path: `${root}\\rex4w-usage.json`, contents: JSON.stringify({ host: "pc", five_hour: { used_percentage: 43.6, resets_at: Z("2026-12-07T18:00:00Z") / 1000, at: NOW / 1000 - 30 }, seven_day: { used_percentage: 81, resets_at: Z("2026-12-11T08:00:00Z") / 1000, at: NOW / 1000 - 30 } }) });
   await claude.refresh("local");
+  await writeCodex(root, `${root.replace(/[\\/]claude[\\/]?$/i, "")}\\proj`);
   // The test shell stands in for a second machine on the same account.
   await invoke("usage_forget", { server: "shell:test" });
   await claude.refresh("shell:test").catch(() => {});
   const fc = await fakeClaude(c, fx.proj, fx.bin);
   await until(() => claude.pane("local", fc.session, fc.block)?.id === SID_A, 20000, c.sleep);
   // A second pane next to it, for a fuller view.
-  await c.act("session.new_split", { block_id: fc.block, direction: "horizontal", layout: { block: { flavor: "com.superlogical.terminal.shell" } } });
+  await c.act("session.new_split", { anchor_id: fc.block, direction: "horizontal", side: "after", focus: false, layout: { block: { flavor: "com.superlogical.terminal.shell" } } });
   await c.sleep(2500);
   await until(() => (resources.hosts.local?.cpu.length ?? 0) >= 12, 45000, c.sleep);
   if (what === "card") {
+    settings["sidebar.view"] = "servers";
+    await c.sleep(500);
     document.querySelector<HTMLElement>('[data-meter="local"] .line')?.click();
     await until(() => (resources.hosts.local?.panes.filter((p) => p.cpu != null).length ?? 0) > 1, 15000, c.sleep);
   } else if (what === "account") {

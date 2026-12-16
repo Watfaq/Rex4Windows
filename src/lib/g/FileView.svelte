@@ -25,8 +25,14 @@
     ondiff?: () => void;
     /** After a save (the panel refreshes its git markers). */
     onsaved?: () => void;
+    /** Shown as an "Open on this PC" button (rex open: download, then the default app). */
+    onopen?: () => void;
+    /** The file as already read (shown without reading it again). */
+    initial?: FileData;
+    /** Where the file comes from, shown before its folder (rex open: the server's name). */
+    from?: string;
   };
-  let { open = $bindable(), server, path, editing = $bindable(false), ondiff, onsaved }: Props = $props();
+  let { open = $bindable(), server, path, editing = $bindable(false), ondiff, onsaved, onopen, from, initial }: Props = $props();
 
   let data = $state<FileData | null>(null);
   let error = $state("");
@@ -77,7 +83,8 @@
     if (open) {
       mdView = "rendered";
       saved = "";
-      load();
+      if (initial) ((data = initial), (error = ""), (dirty = false));
+      else load();
     } else {
       ed?.destroy();
       ed = null;
@@ -197,7 +204,7 @@
   <div class="head">
     <Icon name="file" size={14} />
     <span class="path" title={path}>{name}</span>
-    <span class="dim" title={path}>{path.slice(0, path.length - name.length)}</span>
+    <span class="dim" title={path}>{from ? `${from}: ` : ""}{path.slice(0, path.length - name.length)}</span>
     <span class="grow"></span>
     {#if data && data.kind !== "large"}<span class="dim">{sizeText(data.size)}</span>{/if}
     {#if text}
@@ -215,6 +222,7 @@
       />
     {/if}
     {#if ondiff}<Button size="sm" icon="diff" onclick={ondiff}>Diff</Button>{/if}
+    {#if onopen}<Button size="sm" icon="open" class="file-open-local" onclick={onopen} title="Download to Downloads\Rex and open it with its default app">Open on this PC</Button>{/if}
     <IconButton icon="refresh" size="sm" label="Reload from disk" onclick={reload} disabled={loading} />
     {#if text && !editing}
       <Button size="sm" icon="edit" onclick={startEdit}>Edit</Button>
@@ -246,7 +254,7 @@
     {:else if error && !data}
       <div class="msg err">{error}</div>
     {:else if data?.kind === "large"}
-      <div class="msg">This file is {sizeText(data.size)}: too large to show here (up to {sizeText(data.limit)}). Download it from the file list instead.</div>
+      <div class="msg">This file is {sizeText(data.size)}: too large to show here (up to {sizeText(data.limit)}). {onopen ? "Use Open on this PC." : "Download it from the file list instead."}</div>
     {:else if data?.kind === "binary"}
       <div class="msg">Binary file ({sizeText(data.size)}): nothing to show as text.</div>
     {:else if data?.kind === "notutf8"}

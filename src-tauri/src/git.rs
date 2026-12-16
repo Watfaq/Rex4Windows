@@ -82,6 +82,10 @@ fn sh_cd(dir: &str) -> String {
     }
 }
 
+/// Where programs git starts itself are (git-lfs for a filter or a hook) that a shell which isn't a
+/// login shell misses, Homebrew's first of all. Last in PATH, so git itself stays the one it was.
+const MORE_PATH: &str = r#"export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin:$HOME/.local/bin""#;
+
 /// The command that runs `git <args>` in `dir`.
 fn command(runner: &Runner, dir: &str, args: &[&str]) -> Command {
     match runner {
@@ -96,12 +100,12 @@ fn command(runner: &Runner, dir: &str, args: &[&str]) -> Command {
             // The app's SSH agent in the distro (agent.rs), for a fetch over ssh: wsl.exe's own
             // environment has none. The folder is $0 and git's arguments "$@", so nothing is quoted.
             const SH: &str = r#"s="$HOME/.rex4w/ssh-agent.sock"; [ -z "$SSH_AUTH_SOCK" ] && [ -S "$s" ] && export SSH_AUTH_SOCK="$s"; GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C exec git -C "$0" "$@""#;
-            c.args(["-d", d, "--cd", "/", "-e", "sh", "-c", SH, dir]).args(args);
+            c.args(["-d", d, "--cd", "/", "-e", "sh", "-c", &format!("{MORE_PATH}; {SH}"), dir]).args(args);
             c
         }
         Runner::Ssh(dest) => {
             let q = crate::usage::remote::quote;
-            let script = format!("{} || exit 3; GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C exec git {}", sh_cd(dir), args.iter().map(|a| q(a)).collect::<Vec<_>>().join(" "));
+            let script = format!("{} || exit 3; {MORE_PATH}; GIT_OPTIONAL_LOCKS=0 GIT_TERMINAL_PROMPT=0 LC_ALL=C exec git {}", sh_cd(dir), args.iter().map(|a| q(a)).collect::<Vec<_>>().join(" "));
             projects::ssh(dest, &script)
         }
     }
@@ -411,271 +415,6 @@ async fn diff_at(runner: &Runner, dir: &str, path: &str, untracked: bool) -> Cmd
     Ok(json!({"text": String::from_utf8_lossy(&out), "truncated": cut}))
 }
 
-/// Claude Code's folder for a working directory: every character but a letter or digit as `-`.
-fn claude_project_dir(dir: &str) -> String {
-    dir.trim_end_matches(['/', '\\']).chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect()
-}
-
-/// PR links in a text (`https://<host>/<owner>/<repo>/pull/<n>`), with how often each appears.
-fn pr_urls(text: &str) -> Vec<(u64, String)> {
-    let mut out: Vec<(u64, String)> = vec![];
-    let ok = |c: char| c.is_ascii_alphanumeric() || "-_.".contains(c);
-    let mut rest = text;
-    while let Some(i) = rest.find("https://") {
-        rest = &rest[i + 8..];
-        let host: String = rest.chars().take_while(|&c| ok(c)).collect();
-        let mut parts = vec![host.clone()];
-        let mut at = host.len();
-        for _ in 0..3 {
-            if !rest[at..].starts_with('/') {
-                break;
-            }
-            let seg: String = rest[at + 1..].chars().take_while(|&c| ok(c)).collect();
-            at += 1 + seg.len();
-            parts.push(seg);
-        }
-        if parts.len() == 4 && parts[3] == "pull" && rest[at..].starts_with('/') {
-            let n: String = rest[at + 1..].chars().take_while(char::is_ascii_digit).collect();
-            if !n.is_empty() && !parts[1].is_empty() && !parts[2].is_empty() && host.contains('.') {
-                let url = format!("https://{}/{}/{}/pull/{}", parts[0], parts[1], parts[2], n);
-                match out.iter_mut().find(|x| x.1 == url) {
-                    Some(x) => x.0 += 1,
-                    None => out.push((1, url)),
-                }
-            }
-        }
-    }
-    out
-}
-
-/// `PR #123` / `pull request #123` in a text, with counts.
-fn pr_refs(text: &str) -> Vec<(u64, u64)> {
-    let mut out: Vec<(u64, u64)> = vec![];
-    let low = text.to_ascii_lowercase();
-    for key in ["pr #", "pr#", "pull request #"] {
-        let mut from = 0;
-        while let Some(i) = low[from..].find(key) {
-            let s = from + i + key.len();
-            let before_ok = from + i == 0 || !low.as_bytes()[from + i - 1].is_ascii_alphanumeric();
-            let n: String = low[s..].chars().take_while(char::is_ascii_digit).collect();
-            if before_ok && n.len() >= 2 && n.len() <= 7 {
-                let n: u64 = n.parse().unwrap_or(0);
-                match out.iter_mut().find(|x| x.1 == n) {
-                    Some(x) => x.0 += 1,
-                    None => out.push((1, n)),
-                }
-            }
-            from = s;
-        }
-    }
-    out
-}
-
-/// One transcript's PR facts in the line format the remote script prints:
-/// `F\t<file>`, `T\t<mtime secs>`, its last title record, its `pr-link` records,
-/// `M\t<count>\t<url>` (links mentioned anywhere), `N\t<count>\t<n>` (`PR #n` in Claude's replies).
-fn transcript_facts(file: &str, mtime: u64, text: &str) -> String {
-    let mut s = format!("F\t{file}\nT\t{mtime}\n");
-    // Where Claude Code last worked: its folder can differ from the terminal's (a worktree).
-    let cwd = text.lines().rev().filter(|l| l.contains("\"cwd\"")).find_map(|l| serde_json::from_str::<Value>(l).ok()?["cwd"].as_str().map(String::from));
-    if let Some(cwd) = cwd {
-        s += &format!("C\t{cwd}\n");
-    }
-    let pick = |k: &str| text.lines().filter(|l| l.contains(k)).last();
-    if let Some(t) = pick("\"ai-title\"").or_else(|| pick("\"custom-title\"")) {
-        s += t;
-        s.push('\n');
-    }
-    for l in text.lines().filter(|l| l.contains("\"pr-link\"")) {
-        s += l;
-        s.push('\n');
-    }
-    // Links typed by the user or written by Claude, not those in tool output (search results,
-    // gh listings, a bot's PR summary): those name PRs the conversation never was about.
-    let said: String = text.lines().filter(|l| !l.contains("\"tool_result\"") && (l.contains("\"type\":\"user\"") || l.contains("\"type\":\"assistant\""))).collect::<Vec<_>>().join("
-");
-    for (c, u) in pr_urls(&said) {
-        s += &format!("M\t{c}\t{u}\n");
-    }
-    let replies: String = text.lines().filter(|l| l.contains("\"type\":\"assistant\"")).collect::<Vec<_>>().join("\n");
-    for (c, n) in pr_refs(&replies) {
-        s += &format!("N\t{c}\t{n}\n");
-    }
-    s
-}
-
-/// From the lines `transcript_facts` (or the remote script) prints:
-/// `[{session, title, last, prs: [{number, url, why, count}]}]`. A session's PRs: those it
-/// linked (`why: "created"`, latest first), then those it mentions (`"mentioned"`, most often
-/// first; `PR #n` counts for the repository its links are in).
-fn parse_claude_prs(out: &str) -> Vec<Value> {
-    #[derive(Default)]
-    struct Cur {
-        session: String,
-        title: String,
-        last: u64,
-        cwd: String,
-        links: Vec<(u64, String)>,
-        urls: Vec<(u64, String)>,
-        refs: Vec<(u64, u64)>,
-    }
-    let mut list: Vec<Value> = vec![];
-    let flush = |c: Option<Cur>, list: &mut Vec<Value>| {
-        let Some(c) = c else { return };
-        let mut prs: Vec<Value> = vec![];
-        let num = |u: &str| u.rsplit('/').next().and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
-        for (n, url) in c.links.iter().rev() {
-            if !prs.iter().any(|p| p["url"] == *url) {
-                prs.push(json!({"number": n, "url": url, "why": "created"}));
-            }
-        }
-        // `PR #n`: in the repository most of its links are in.
-        let mut repos: Vec<(u64, String)> = vec![];
-        for (cnt, u) in c.links.iter().map(|(_, u)| (1, u)).chain(c.urls.iter().map(|(n, u)| (*n, u))) {
-            let base = u.rsplit_once("/pull/").map(|x| x.0.to_string()).unwrap_or_default();
-            match repos.iter_mut().find(|x| x.1 == base) {
-                Some(x) => x.0 += cnt,
-                None => repos.push((cnt, base)),
-            }
-        }
-        repos.sort_by(|a, b| b.0.cmp(&a.0));
-        let mut mentioned: Vec<(u64, String)> = c.urls.clone();
-        if let Some((_, base)) = repos.first().filter(|r| !r.1.is_empty()) {
-            for (cnt, n) in &c.refs {
-                let url = format!("{base}/pull/{n}");
-                match mentioned.iter_mut().find(|x| x.1 == url) {
-                    Some(x) => x.0 += cnt,
-                    None => mentioned.push((*cnt, url)),
-                }
-            }
-        }
-        mentioned.sort_by(|a, b| b.0.cmp(&a.0));
-        for (cnt, url) in mentioned {
-            if !prs.iter().any(|p| p["url"] == *url) {
-                prs.push(json!({"number": num(&url), "url": url, "why": "mentioned", "count": cnt}));
-            }
-        }
-        list.push(json!({"session": c.session, "title": c.title, "last": c.last * 1000, "cwd": c.cwd, "prs": prs}));
-    };
-    let mut cur: Option<Cur> = None;
-    for line in out.lines() {
-        if let Some(f) = line.strip_prefix("F\t") {
-            flush(cur.take(), &mut list);
-            let session = f.rsplit(['/', '\\']).next().unwrap_or(f).trim_end_matches(".jsonl").to_string();
-            cur = Some(Cur { session, ..Default::default() });
-            continue;
-        }
-        let Some(c) = cur.as_mut() else { continue };
-        if let Some(d) = line.strip_prefix("C\t") {
-            c.cwd = d.trim().to_string();
-            continue;
-        }
-        if let Some(t) = line.strip_prefix("T\t") {
-            c.last = t.trim().parse().unwrap_or(0);
-            continue;
-        }
-        if let Some(m) = line.strip_prefix("M\t") {
-            if let Some((cnt, url)) = m.split_once('\t') {
-                if url.starts_with("https://") && repo_of(url).is_some() {
-                    c.urls.push((cnt.trim().parse().unwrap_or(1), url.trim().to_string()));
-                }
-            }
-            continue;
-        }
-        if let Some(m) = line.strip_prefix("N\t") {
-            if let Some((cnt, n)) = m.split_once('\t') {
-                if let Ok(n) = n.trim().parse::<u64>() {
-                    c.refs.push((cnt.trim().parse().unwrap_or(1), n));
-                }
-            }
-            continue;
-        }
-        let Ok(v) = serde_json::from_str::<Value>(line) else { continue };
-        match v["type"].as_str() {
-            Some("ai-title") => c.title = v["aiTitle"].as_str().unwrap_or("").to_string(),
-            Some("custom-title") if c.title.is_empty() => c.title = v["customTitle"].as_str().unwrap_or("").to_string(),
-            Some("pr-link") => {
-                if let (Some(n), Some(url)) = (v["prNumber"].as_u64(), v["prUrl"].as_str()) {
-                    if url.starts_with("https://") && repo_of(url).is_some() {
-                        c.links.push((n, url.to_string()));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    flush(cur.take(), &mut list);
-    list
-}
-
-/// The Claude Code sessions of a folder (the 15 latest of this week) and the pull requests each
-/// created or mentions, with each session's title (Claude Code shows it as the terminal title, so
-/// a pane can be matched to its session) and when it last changed: read where the folder is, from
-/// `~/.claude/projects/<folder>/*.jsonl` (`pr-link`, `ai-title`, PR links, `PR #n`).
-#[tauri::command]
-pub async fn rex_claude_prs(state: State<'_, AppState>, server: String, path: String) -> CmdResult<Value> {
-    let (_, runner, dir) = target(&state, &server, &path).await?;
-    let sub = claude_project_dir(&dir);
-    let out = match &runner {
-        Runner::Local => {
-            let base = std::env::var_os("REX4W_CLAUDE_DIR")
-                .filter(|_| std::env::var_os("REX4W_AUTOTEST").is_some())
-                .map(std::path::PathBuf::from)
-                .or_else(|| std::env::var_os("USERPROFILE").map(|h| std::path::PathBuf::from(h).join(".claude")));
-            let Some(base) = base else { return Ok(json!([])) };
-            let folder = base.join("projects").join(&sub);
-            tokio::task::spawn_blocking(move || {
-                let week = std::time::SystemTime::now() - Duration::from_secs(7 * 86400);
-                let mut files: Vec<(std::time::SystemTime, std::path::PathBuf)> = std::fs::read_dir(&folder)
-                    .into_iter()
-                    .flatten()
-                    .flatten()
-                    .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("jsonl"))
-                    .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
-                    .filter(|(t, _)| *t >= week)
-                    .collect();
-                files.sort_by(|a, b| b.0.cmp(&a.0));
-                let mut s = String::new();
-                for (t, p) in files.into_iter().take(15) {
-                    let Ok(text) = std::fs::read_to_string(&p) else { continue };
-                    let secs = t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-                    s += &transcript_facts(&p.display().to_string(), secs, &text);
-                }
-                s
-            })
-            .await
-            .unwrap_or_default()
-        }
-        _ => {
-            let script = format!(
-                r#"cd "$HOME/.claude/projects/"{} 2>/dev/null || exit 0
-for f in $(ls -t *.jsonl 2>/dev/null | head -n 15); do
-  [ -n "$(find "$f" -mtime -7 2>/dev/null)" ] || continue
-  printf 'F\t%s\nT\t%s\n' "$f" "$(stat -c %Y "$f" 2>/dev/null || stat -f %m "$f")"
-  grep -o '"cwd":"[^"]*"' "$f" | tail -n 1 | awk -F'"' '{{printf "C\t%s\n", $4}}'
-  grep -h '"ai-title"' "$f" | tail -n 1
-  grep -h '"pr-link"' "$f" | sed -n 's/.*"prNumber":\([0-9]*\).*"prUrl":"\([^"]*\)".*/{{"type":"pr-link","prNumber":\1,"prUrl":"\2"}}/p' | awk '!s[$0]++' | tail -n 50
-  grep -E '"type":"(user|assistant)"' "$f" | grep -v '"tool_result"' | grep -oE 'https://[A-Za-z0-9.-]+/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[0-9]+' | sort | uniq -c | sort -rn | head -n 30 | awk '{{printf "M\t%s\t%s\n", $1, $2}}'
-  grep -h '"type":"assistant"' "$f" | grep -oiE '(^|[^A-Za-z0-9])(pr ?|pull request )#[0-9]{{2,7}}' | grep -oE '[0-9]+$' | sort | uniq -c | sort -rn | head -n 30 | awk '{{printf "N\t%s\t%s\n", $1, $2}}'
-done"#,
-                crate::usage::remote::quote(&sub)
-            );
-            let c = match &runner {
-                Runner::Wsl(d) => {
-                    let mut c = Command::new("wsl.exe");
-                    c.args(["-d", d, "--cd", "/", "-e", "sh", "-c", &script]);
-                    c
-                }
-                Runner::Ssh(dest) => projects::ssh(dest, &script),
-                Runner::Local => unreachable!(),
-            };
-            let (b, _, _, _) = run_cmd(c, "sh").await?;
-            String::from_utf8_lossy(&b).into_owned()
-        }
-    };
-    Ok(Value::Array(parse_claude_prs(&out)))
-}
-
 /// `owner/repo` (with the host when it isn't github.com) of a PR link, for `gh -R`.
 pub(crate) fn repo_of(url: &str) -> Option<String> {
     let rest = url.strip_prefix("https://")?;
@@ -961,25 +700,6 @@ mod tests {
     }
 
     #[test]
-    fn claude_prs() {
-        assert_eq!(claude_project_dir("/home/u/projects/app"), "-home-u-projects-app");
-        assert_eq!(claude_project_dir(r"C:\Users\u\x.y"), "C--Users-u-x-y");
-        let out = "F\t./a.jsonl\nT\t100\nC\t/w/tree\n{\"type\":\"ai-title\",\"aiTitle\":\"app PR #41\"}\n{\"type\":\"pr-link\",\"prNumber\":41,\"prUrl\":\"https://github.com/o/r/pull/41\"}\nM\t5\thttps://github.com/o/r/pull/41\nM\t2\thttps://github.com/x/y/pull/9\nN\t3\t37\nF\t./b.jsonl\n{\"type\":\"pr-link\",\"prNumber\":2,\"prUrl\":\"http://x\"}\n";
-        let v = parse_claude_prs(out);
-        assert_eq!(v.len(), 2);
-        assert_eq!((v[0]["session"].as_str(), v[0]["title"].as_str(), v[0]["last"].as_u64()), (Some("a"), Some("app PR #41"), Some(100_000)));
-        assert_eq!(v[0]["cwd"].as_str(), Some("/w/tree"));
-        assert!(transcript_facts("x", 1, "{\"cwd\":\"/a\"}\n{\"cwd\":\"/w/tree\"}\n").contains("C\t/w/tree\n"));
-        let p: Vec<(u64, &str)> = v[0]["prs"].as_array().unwrap().iter().map(|p| (p["number"].as_u64().unwrap(), p["why"].as_str().unwrap())).collect();
-        assert_eq!(p, vec![(41, "created"), (37, "mentioned"), (9, "mentioned")]);
-        assert_eq!(v[0]["prs"][1]["url"].as_str(), Some("https://github.com/o/r/pull/37"));
-        assert!(v[1]["prs"].as_array().unwrap().is_empty());
-        let text = "see https://github.com/o/r/pull/12 and https://github.com/o/r/pull/12, not https://github.com/o/r/issues/3";
-        assert_eq!(pr_urls(text), vec![(2, "https://github.com/o/r/pull/12".to_string())]);
-        assert_eq!(pr_refs("Merged PR #44; see pull request #99 and APR #5"), vec![(1, 44), (1, 99)]);
-    }
-
-    #[test]
     fn pr_actions() {
         let u = "https://github.com/o/r/pull/5";
         assert_eq!(repo_of(u).as_deref(), Some("o/r"));
@@ -1015,6 +735,16 @@ mod tests {
         assert_eq!(e[3].path, "b c.txt");
         assert_eq!(e[4].xy, "UU");
         assert_eq!(parse_status(b"## No commits yet on main\0").0.as_deref(), Some("main"));
+    }
+
+    #[test]
+    fn git_finds_its_helpers() {
+        for r in [Runner::Wsl("D".into()), Runner::Ssh("u@h".into())] {
+            let c = command(&r, "/r", &["status"]);
+            let a = c.as_std().get_args().map(|a| a.to_string_lossy()).collect::<Vec<_>>().join(" ");
+            let (path, git) = (a.find(r#"export PATH="$PATH:/opt/homebrew/bin:"#), a.find("exec git"));
+            assert!(path.is_some() && path < git, "{a}");
+        }
     }
 
     #[test]

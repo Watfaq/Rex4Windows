@@ -51,6 +51,14 @@ impl Totals {
         self.cost += r.cost;
         self.messages += 1;
     }
+    pub fn plus(&mut self, o: &Totals) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_write += o.cache_write;
+        self.cost += o.cost;
+        self.messages += o.messages;
+    }
 }
 
 #[derive(Clone, Debug)]

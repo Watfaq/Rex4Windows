@@ -1,23 +1,16 @@
 // Claude Code usage per server from its transcripts (usage_claude in
-// src-tauri/src/usage/claude.rs), and which pane runs which Claude Code
-// session.
-//
-// Panes are matched to transcripts by folder: a pane whose foreground program
-// is Claude Code (process name claude, or a node script from the
-// @anthropic-ai/claude-code package, or a program status from Claude) gets
-// the most recently active session whose cwd is the program's folder. Several
-// Claude panes in one folder get the sessions in order of recent activity.
+// src-tauri/src/usage/claude.rs); which pane runs which session: sessions.ts.
 import { invoke } from "@tauri-apps/api/core";
 import type { ServerInfo } from "../rex";
-import { procs, progName, type Proc } from "../procinfo.svelte";
-import { status as progs } from "../status.svelte";
 import { poll, ticker } from "./poll.svelte";
 import { usageCapable } from "./resources.svelte";
 import { parseResetText, tokensOf } from "./format";
+import { AgentUsage, type AgentSession, type Totals } from "./sessions";
 
-export type Totals = { input: number; output: number; cache_read: number; cache_write: number; cost: number; messages: number };
+export type { Totals };
+
 export type UWindow = { start: number; end: number; active: boolean; first: number; last: number; totals: Totals };
-export type USession = { id: string; cwd: string; file: string; first: number; last: number; model: string; totals: Totals; today: Totals; window: Totals; pr?: { number: number; url: string } };
+export type USession = AgentSession & { file: string; first: number; window: Totals; pr?: { number: number; url: string } };
 export type ULimit = { ts: number; text: string; kind: string; reset_ms: number | null; session: string };
 export type Account = { uuid: string; email: string };
 export type Summary = {
@@ -82,37 +75,8 @@ export type Reset = { kind: "5h" | "weekly"; start: number | null; end: number; 
 
 const EVERY_LOCAL = 15000;
 
-export const isClaudeProc = (p: Proc | null | undefined) =>
-  !!p && (/^claude$/i.test(progName(p)) || /claude-code|@anthropic-ai[\\/]claude/i.test(`${p.script ?? ""} ${p.path ?? ""}`));
-
-/** Paths compare without case on Windows-style paths, and without a trailing separator. */
-export function normPath(p: string | undefined | null): string {
-  if (!p) return "";
-  let s = p.replace(/[\\/]+$/, "");
-  if (/^[A-Za-z]:/.test(s) || s.includes("\\")) s = s.replace(/\//g, "\\").toLowerCase();
-  return s;
-}
-
-/**
- * Pair panes with sessions: within one folder, panes (in key order) get the
- * sessions active most recently. `panes`: key → cwd.
- */
-export function matchPanes(panes: { key: string; cwd: string }[], sessions: USession[]): Record<string, USession> {
-  const byCwd = new Map<string, string[]>();
-  for (const p of [...panes].sort((a, b) => a.key.localeCompare(b.key))) {
-    const c = normPath(p.cwd);
-    if (!c) continue;
-    byCwd.set(c, [...(byCwd.get(c) ?? []), p.key]);
-  }
-  const out: Record<string, USession> = {};
-  for (const [cwd, keys] of byCwd) {
-    const cands = sessions.filter((s) => normPath(s.cwd) === cwd).sort((a, b) => b.last - a.last);
-    keys.forEach((k, i) => cands[i] && (out[k] = cands[i]));
-  }
-  return out;
-}
-
-class ClaudeStore {
+class ClaudeStore extends AgentUsage<USession> {
+  readonly agent = "claude";
   hosts = $state<Record<string, HostUsage>>({});
   accounts = $state<AccountUsage[]>([]);
   ticks = $state(0);
@@ -225,28 +189,11 @@ class ClaudeStore {
     );
   }
 
-  /** Claude Code panes of a server (key server|session|block → cwd), from what procs knows. */
-  claudePanes(server: string): { key: string; cwd: string }[] {
-    const out: { key: string; cwd: string }[] = [];
-    for (const [key, info] of Object.entries(procs.info)) {
-      if (!key.startsWith(`${server}|`)) continue;
-      const [, session, block] = key.split("|");
-      const app = progs.get(server, session, block)?.app ?? "";
-      if (!isClaudeProc(info.fg) && !/claude/i.test(app)) continue;
-      out.push({ key, cwd: info.fg?.cwd ?? info.pwd?.path ?? "" });
-    }
-    return out;
+  sessionsOf(server: string) {
+    return this.hosts[server]?.sum?.sessions ?? [];
   }
-
-  /** server|session|block → the Claude Code session it runs. */
-  matches(server: string): Record<string, USession> {
-    const sum = this.hosts[server]?.sum;
-    if (!sum) return {};
-    return matchPanes(this.claudePanes(server), sum.sessions);
-  }
-
-  pane(server: string, session: string, block: string): USession | null {
-    return this.matches(server)[`${server}|${session}|${block}`] ?? null;
+  get used() {
+    return Object.keys(this.hosts).filter((id) => (this.hosts[id].sum?.records ?? 0) > 0 || this.hosts[id].sum?.limits.length);
   }
 
   /** The account's official 5-hour and weekly use, from whichever of its machines knows best. */

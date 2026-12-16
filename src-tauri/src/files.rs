@@ -306,9 +306,124 @@ async fn save_at(pl: &Place, path: &str, text: &str, bom: bool, expect: Option<&
     Ok(json!({"ok": true, "hash": hash(&bytes), "size": bytes.len()}))
 }
 
+// ---------------------------------------------------------------- rex open
+
+/// A name that is safe as one Windows path component.
+fn safe_name(s: &str) -> String {
+    let t: String = s.chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let t = t.trim().trim_end_matches(['.', ' ']).to_string();
+    if t.is_empty() || t == "." || t == ".." { "file".into() } else { t }
+}
+
+/// `dir\name`, or `dir\stem (2).ext` and so on when that is taken.
+fn free_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let first = dir.join(name);
+    if !first.exists() {
+        return first;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (2..10000).map(|i| dir.join(format!("{stem} ({i}){ext}"))).find(|p| !p.exists()).unwrap_or(first)
+}
+
+/// Files Windows would run rather than show: `rex open` only puts these in the folder.
+pub fn runs_code(path: &str) -> bool {
+    matches!(
+        ext(path).as_str(),
+        "exe" | "com" | "bat" | "cmd" | "ps1" | "psm1" | "vbs" | "vbe" | "js" | "jse" | "wsf" | "wsh" | "msi" | "msix" | "msp" | "scr" | "pif"
+            | "lnk" | "url" | "hta" | "cpl" | "reg" | "inf" | "jar" | "appx" | "appref-ms" | "application" | "msc" | "scf" | "dll" | "sys" | "ocx" | "library-ms" | "settingcontent-ms" | "diagcab"
+    )
+}
+
+/// Copy a server's file into `Downloads\Rex\<host>\` (for `rex open`): its local path.
+/// Up to 30 minutes; a copy that fails leaves nothing behind.
+#[tauri::command]
+pub async fn rex_file_fetch(state: State<'_, AppState>, server: String, path: String, host: String) -> CmdResult<String> {
+    let pl = target(&state, &server, &path).await?;
+    let base = PathBuf::from(crate::workspace::rex_download_dir()?).join("Rex").join(safe_name(&host));
+    std::fs::create_dir_all(&base).map_err(|e| format!("{}: {e}", base.display()))?;
+    let name = safe_name(path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or("file"));
+    let dest = free_path(&base, &name);
+    let work = async {
+        match &pl {
+            Place::Local(p) => {
+                if std::fs::metadata(p).map_err(io_msg)?.is_dir() {
+                    return Err("It's a folder".to_string());
+                }
+                tokio::fs::copy(p, &dest).await.map_err(io_msg)?;
+                Ok(())
+            }
+            Place::Ssh(dest_host, p) => {
+                let f = sh_path(p);
+                let script = format!(
+                    "f={f}; [ -e \"$f\" ] || {{ echo 'Not found' >&2; exit 4; }}; [ -d \"$f\" ] && {{ echo \"It's a folder\" >&2; exit 5; }}; exec cat \"$f\""
+                );
+                let mut c = projects::ssh(dest_host, &script);
+                #[cfg(windows)]
+                c.creation_flags(crate::rex::transport::CREATE_NO_WINDOW);
+                c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).kill_on_drop(true);
+                let mut child = c.spawn().map_err(|e| format!("couldn't start ssh: {e}"))?;
+                let mut out = child.stdout.take().unwrap();
+                let mut err = child.stderr.take().unwrap();
+                let mut file = tokio::fs::File::create(&dest).await.map_err(io_msg)?;
+                let (copied, e) = tokio::join!(tokio::io::copy(&mut out, &mut file), async {
+                    let mut e = Vec::new();
+                    let _ = err.read_to_end(&mut e).await;
+                    e
+                });
+                copied.map_err(|e| e.to_string())?;
+                file.flush().await.ok();
+                let code = child.wait().await.map_err(|e| e.to_string())?.code().unwrap_or(-1);
+                if code != 0 {
+                    let e = String::from_utf8_lossy(&e).trim().to_string();
+                    return Err(if e.is_empty() { format!("ssh exited with {code}") } else { e });
+                }
+                Ok(())
+            }
+        }
+    };
+    let r = match tokio::time::timeout(Duration::from_secs(30 * 60), work).await {
+        Ok(r) => r,
+        Err(_) => Err("the download took too long".into()),
+    };
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&dest);
+        return Err(e);
+    }
+    Ok(dest.display().to_string())
+}
+
+/// Open a downloaded file with its default app, or only show it in its folder when it
+/// is a program or script (or `reveal`). Self-tests print instead.
+#[tauri::command]
+pub fn rex_open_local(app: tauri::AppHandle, path: String, reveal: bool) -> CmdResult<serde_json::Value> {
+    use tauri_plugin_opener::OpenerExt;
+    let reveal = reveal || runs_code(&path);
+    if crate::tray::autotest() {
+        println!("AUTOTEST {}", json!({"open_local": path, "reveal": reveal, "suppressed": true}));
+        return Ok(json!({"opened": false, "revealed": reveal, "path": path}));
+    }
+    if reveal {
+        app.opener().reveal_item_in_dir(&path).map_err(|e| e.to_string())?;
+    } else {
+        app.opener().open_path(&path, None::<&str>).map_err(|e| e.to_string())?;
+    }
+    Ok(json!({"opened": !reveal, "revealed": reveal, "path": path}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_names() {
+        assert_eq!(safe_name("a:b?.png"), "a_b_.png");
+        assert_eq!(safe_name(".."), "file");
+        assert_eq!(safe_name("x. "), "x");
+        assert!(runs_code("/tmp/setup.EXE") && runs_code("a.ps1") && !runs_code("shot.png") && !runs_code("notes.md"));
+    }
 
     #[test]
     fn kinds() {

@@ -1,6 +1,6 @@
 <script lang="ts">
   // The right panel's PRs: every pull request of the tab's panes, each once
-  // (what Claude Code sessions there created or mention, and the branches' own
+  // (what the agents' sessions there created or mention, and the branches' own
   // PRs; pr.svelte.ts), in groups by state (Open, Draft, Merged, Closed; the
   // last two folded), each group newest change first. A row shows its checks
   // (failed / running / passed), the review decision, why it is listed and the
@@ -102,9 +102,13 @@
   let method = $state<"squash" | "merge" | "rebase">("squash");
   let note = $state<{ ok: boolean; text: string } | null>(null);
 
-  const claudePanes = $derived(blocks.filter((b) => prs.isClaude(server, session, b)));
+  /** The tab's panes with a coding agent to send to. */
+  const agentPanes = $derived(blocks.filter((b) => prs.agentOf(server, session, b)));
+  const agentName = (b: string | undefined) => ((b && prs.agentOf(server, session, b)?.short) || "Claude");
+  /** Where a PR's messages go: the pane it was found in, else the tab's first with an agent. */
+  const agentFor = (p: PanePr) => (agentPanes.includes(p.block) ? p.block : agentPanes[0]);
   const dirOf = (p: PanePr) => prs.dirOf(server, session, p.block) ?? "~";
-  const shellPane = (p: PanePr) => !prs.isClaude(server, session, p.block);
+  const shellPane = (p: PanePr) => !prs.agentOf(server, session, p.block);
 
   function copy(t: string, what: string) {
     if ((window as any).__rexAutotest && !(window as any).__rexRealClipboard) (window as any).__rexClipboard = t;
@@ -165,10 +169,10 @@
     return `Unresolved review comments on PR #${p.pr.number} “${p.pr.title ?? ""}”: ${p.pr.url}\n\n${parts.join("\n\n")}\n\nPlease address each one.`;
   }
   const reviewPrompt = (p: PanePr) => `Please review PR #${p.pr.number} “${p.pr.title ?? ""}”: ${p.pr.url}\nRead the diff (gh pr diff ${p.pr.number}) and point out bugs, risky changes and missing tests, file:line for each. Don't change anything yet.`;
-  /** Paste a message (built when picked) into the tab's Claude pane, after showing it. */
-  async function toClaude(p: PanePr, what: string, build: () => Promise<string> | string) {
-    const to = claudePanes.includes(p.block) ? p.block : claudePanes[0];
-    if (!to) return (note = { ok: false, text: "No Claude Code pane in this tab." });
+  /** Paste a message (built when picked) into the tab's Claude or Codex pane, after showing it. */
+  async function toAgent(p: PanePr, what: string, build: () => Promise<string> | string) {
+    const to = agentFor(p);
+    if (!to) return (note = { ok: false, text: "No Claude Code or Codex pane in this tab." });
     note = { ok: true, text: `Gathering ${what}…` };
     let text = "";
     try {
@@ -177,7 +181,7 @@
       return (note = { ok: false, text: `${e}` });
     }
     note = null;
-    confirmThen(`Paste into ${blockLabel(to)}?`, `Paste ${what} into Claude's input (no Enter; you send it):\n\n${text.length > 1200 ? text.slice(0, 1200) + "…" : text}`, "Paste", async () => {
+    confirmThen(`Paste into ${blockLabel(to)}?`, `Paste ${what} into ${agentName(to)}'s input (no Enter; you send it):\n\n${text.length > 1200 ? text.slice(0, 1200) + "…" : text}`, "Paste", async () => {
       await paste(to, text);
       return `Pasted ${what} into ${blockLabel(to)}.`;
     });
@@ -203,7 +207,8 @@
     const isOpen = st === "OPEN";
     const n = `#${pr.number}`;
     const af = autofix.isOn(pr.url);
-    const noClaude = !claudePanes.length;
+    const noAgent = !agentPanes.length;
+    const who = agentName(agentFor(p));
     const items: MenuItem[] = [
       { label: "Open details", icon: "open", run: () => openPr(p) },
       { label: "Open in browser", run: () => invoke("rex_open_url", { url: pr.url }).catch(() => {}) },
@@ -221,9 +226,9 @@
       );
     items.push(
       "sep",
-      { label: "Send failed CI logs to Claude…", disabled: noClaude || !pr.checks?.bad, run: () => toClaude(p, "the failed checks' logs", () => failedLogsMessage(p)) },
-      { label: "Send unresolved review comments to Claude…", disabled: noClaude, run: () => toClaude(p, "the unresolved review comments", () => threadsMessage(p)) },
-      { label: "Ask Claude to review this PR…", disabled: noClaude, run: () => toClaude(p, "a review request", () => reviewPrompt(p)) },
+      { label: `Send failed CI logs to ${who}…`, disabled: noAgent || !pr.checks?.bad, run: () => toAgent(p, "the failed checks' logs", () => failedLogsMessage(p)) },
+      { label: `Send unresolved review comments to ${who}…`, disabled: noAgent, run: () => toAgent(p, "the unresolved review comments", () => threadsMessage(p)) },
+      { label: `Ask ${who} to review this PR…`, disabled: noAgent, run: () => toAgent(p, "a review request", () => reviewPrompt(p)) },
     );
     if (isOpen) {
       items.push("sep", {
@@ -233,7 +238,7 @@
           if (af) return autofix.disable(pr.url);
           // Said, not a menu item that doesn't react.
           void autofix.choose(server, session, pr.url, blocks).then((c) => {
-            // No Claude Code pane, or not clear which one works on it: the PR view says so (no notice).
+            // No agent's pane, or not clear which one works on it: the PR view says so (no notice).
             if ("none" in c || "ask" in c) return openPr(p);
             autofix.enable({ url: pr.url, number: pr.number, server, session, block: c.block, dir: dirOf(p), picked: c.picked, conv: c.conv });
           });
@@ -323,7 +328,7 @@
                   {#if p.pr.review && reviewWord[p.pr.review]}<span class="rv {p.pr.review.toLowerCase()}" data-pr-review={p.pr.review}>{reviewWord[p.pr.review]}</span>{/if}
                 </span>
                 <span class="l5">
-                  <span class="why" data-pr-why-linked={p.why} title={p.why === "created" ? "Claude Code linked it to this conversation: it opened the PR or pushed to its branch" : p.why === "branch" ? "The PR of the branch this pane works on" : "A link to it, or PR #n, in what you or Claude wrote in this conversation"}>{p.why === "created" ? "Worked on here" : p.why === "branch" ? "This branch" : `Mentioned${p.count && p.count > 1 ? ` ${p.count}×` : ""}`}</span>
+                  <span class="why" data-pr-why-linked={p.why} title={p.why === "created" ? `${prs.agentOf(server, session, p.block)?.name ?? "The agent"} opened it in this conversation, or pushed to its branch` : p.why === "branch" ? "The PR of the branch this pane works on" : "A link to it, or PR #n, in what you or the agent wrote in this conversation"}>{p.why === "created" ? "Worked on here" : p.why === "branch" ? "This branch" : `Mentioned${p.count && p.count > 1 ? ` ${p.count}×` : ""}`}</span>
                   <span class="from" title="The pane it comes from">· {blockLabel(p.block)}</span>
                 </span>
               </button>

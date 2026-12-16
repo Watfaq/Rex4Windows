@@ -4,8 +4,8 @@
 # keeps what was done (comments, reviews, re-runs, merges) in a state file, so
 # nothing reaches GitHub; a stand-in Claude Code (a script under a claude-code
 # folder that sets its title) with a session record that links PRs #77 and #78
-# (REX4W_CLAUDE_DIR); and a script that prints the bytes it reads. Both
-# overrides are honoured only in self-tests. Removed afterwards.
+# (REX4W_CLAUDE_DIR); a stand-in Codex that created PR #79 (REX4W_CODEX_HOME);
+# and a script that prints the bytes it reads. The overrides are honoured only in self-tests. Removed afterwards.
 param([string]$Exe = "$PSScriptRoot\..\src-tauri\target\debug\rex4windows.exe")
 $d = "$env:TEMP\rex4w-test-pr"
 Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
@@ -98,13 +98,16 @@ console.error("unexpected: " + a.join(" ")); process.exit(2);
 # [...Truncated text #1 +N lines...], and an Enter right behind a paste is taken as part of it. Prints
 # what it gets (GOT) and each message that goes (SENT, and SUM <length>:<hash> of it).
 # Ctrl+A / Ctrl+B: an unsent draft in the box / empty it; Ctrl+E / Ctrl+F: a turn starts / ends;
+# A copy of it under @openai\codex is the stand-in Codex: keeps its session file open and draws Codex's box.
 # Ctrl+N: Enter stops working / works again; Ctrl+O: slow from now on: a paste shows up 1.5 s late, and
 # two Enters after each are lost / as before; Ctrl+C ends it. "bg": says it works on background tasks.
 New-Item -ItemType Directory -Force "$d\claude-code", "$d\claude\sessions" | Out-Null
 @'
 const fs = require("fs"), path = require("path"), C = String.fromCharCode, E = C(27), out = (s) => process.stdout.write(s);
 const title = process.argv[2] || C(0x2733) + " Speed up the parser", id = process.argv[3] || "s77", bg = process.argv[4] === "bg";
-fs.writeFileSync(path.join(__dirname, "..", "claude", "sessions", process.pid + ".json"), JSON.stringify({ pid: process.pid, sessionId: id, kind: "interactive", entrypoint: "cli" }));
+const codex = /openai/.test(__dirname);
+if (codex) fs.openSync(path.join(__dirname, "..", "..", "..", "codex", "sessions", "2026", "12", "08", "rollout-2026-12-08T10-00-00-" + id + ".jsonl"), "a");
+else fs.writeFileSync(path.join(__dirname, "..", "claude", "sessions", process.pid + ".json"), JSON.stringify({ pid: process.pid, sessionId: id, kind: "interactive", entrypoint: "cli" }));
 out(E + "]0;" + title + C(7) + E + "[?2004h");
 if (bg) for (const s of ["state=working", "id=bash1:state=working"]) out(E + "]7501;" + s + ":app=claude-code" + E + C(92));
 let parts = [], run = false, deaf = false, slow = false, lose = 0, n = 0, pasted = 0, drawn = 0, buf = "";
@@ -112,7 +115,7 @@ const R = C(0x2500).repeat(40), shown = () => parts.map((p) => p.show).join("");
 function draw(line) {
   let s = drawn ? E + "[" + drawn + "F" + E + "[J" : "";
   if (line) s += line + "\r\n";
-  const ls = [...(run ? [C(0xb7) + " Cogitating" + C(0x2026) + " (1m 2s)"] : []), R, C(0x276f) + " " + shown(), R, "  auto mode on " + C(0xb7) + (run ? " esc to interrupt" : " 1 shell")];
+  const ls = codex ? [...(run ? [C(0x2022) + " Working (12s " + C(0x2022) + " esc to interrupt)"] : []), "", C(0x203a) + " " + shown(), "", "  ? for shortcuts"] : [...(run ? [C(0xb7) + " Cogitating" + C(0x2026) + " (1m 2s)"] : []), R, C(0x276f) + " " + shown(), R, "  auto mode on " + C(0xb7) + (run ? " esc to interrupt" : " 1 shell")];
   const wide = (l) => [...l].reduce((k, c) => k + (c.charCodeAt(0) > 0x2e00 ? 2 : 1), 0);
   drawn = ls.reduce((k, l) => k + Math.max(1, Math.ceil(wide(l) / (process.stdout.columns || 80))), 0);
   out(s + ls.join("\r\n") + "\r\n");
@@ -166,6 +169,8 @@ process.stdin.on("data", (b) => {
   }
 });
 '@ | Set-Content "$d\claude-code\cli.js"
+New-Item -ItemType Directory -Force "$d\node_modules\@openai\codex", "$d\codex\sessions\2026\12\08" | Out-Null
+Copy-Item "$d\claude-code\cli.js" "$d\node_modules\@openai\codex\cli.js"
 # The same in a WSL shell (node from the PATH, or where fnm keeps it).
 [IO.File]::WriteAllText("$d\wsl.sh", 'n=$(command -v node || ls ~/.local/share/fnm/node-versions/*/installation/bin/node 2>/dev/null | tail -1); exec "$n" "$(dirname "$0")/claude-code/cli.js" WSL s-wsl' + "`n")
 $proj = "$d\claude\projects\" + ("$d\withpr" -replace '[^A-Za-z0-9]', '-')
@@ -198,6 +203,25 @@ New-Item -ItemType Directory -Force $proj | Out-Null
 ) | Set-Content "$proj\s60.jsonl"
 (Get-Item "$proj\s60.jsonl").LastWriteTime = (Get-Date).AddMinutes(-60)
 (Get-Item "$proj\s77.jsonl").LastWriteTime = (Get-Date).AddMinutes(-30)
+# Codex's: one that worked in the worktree lately and created PR 79, and one of the same folder used later.
+function codexSession($id, $cwd, $work, $created, $said) {
+  @(
+    @{ type = "session_meta"; payload = @{ id = $id; cwd = $cwd; originator = "codex-tui"; source = "vscode" } },
+    @{ type = "event_msg"; payload = @{ type = "item_completed"; item = @{ type = "UserMessage"; content = @(@{ type = "text"; text = "go" }) } } },
+    @{ type = "event_msg"; payload = @{ type = "item_completed"; item = @{ type = "CommandExecution"; id = "c1"; command = @("pwsh", "-c", "gh pr create --fill"); aggregated_output = "https://github.com/example/repo/pull/$created"; exit_code = 0 } } },
+    @{ type = "response_item"; payload = @{ type = "message"; role = "assistant"; content = @(@{ type = "output_text"; text = "Like https://github.com/example/repo/pull/$said" }) } },
+    @{ type = "turn_context"; payload = @{ cwd = $work; model = "gpt-5.5" } }
+  ) | ForEach-Object { '{"timestamp":"2026-12-08T10:00:00Z","type":"' + $_.type + '","payload":' + ($_.payload | typeFirst) + '}' } | Set-Content "$d\codex\sessions\2026\12\08\rollout-2026-12-08T10-00-00-$id.jsonl"
+}
+# As Codex writes them: "type" first in the payload and in its item.
+filter typeFirst {
+  $p = [ordered]@{}; foreach ($k in "type", "id", "role", "item") { if ($_.ContainsKey($k)) { $p[$k] = $_[$k] } }; foreach ($k in $_.Keys) { $p[$k] = $_[$k] }
+  if ($p["item"]) { $i = [ordered]@{ type = $p["item"].type }; foreach ($k in $p["item"].Keys) { $i[$k] = $p["item"][$k] }; $p["item"] = $i }
+  $p | ConvertTo-Json -Compress -Depth 8
+}
+codexSession "01a27000-0000-7000-8000-00000000c0de" "$d\withpr" "$d\wt" 79 93
+(Get-Item "$d\codex\sessions\2026\12\08\*c0de.jsonl").LastWriteTime = (Get-Date).AddMinutes(-20)
+codexSession "01a27000-0000-7000-8000-0000000000ff" "$d\withpr" "$d\withpr" 92 94
 # Prints the bytes of each read, in hex, after Ctrl+C (raw mode: it arrives as a byte).
 @'
 process.stdin.setRawMode(true); process.stdin.resume();
@@ -206,9 +230,10 @@ process.stdin.on("data", (b) => { got.push(b.toString("hex")); if (b.includes(3)
 '@ | Set-Content "$d\keys.js"
 $env:REX4W_GH = "$d\gh.cmd"
 $env:REX4W_CLAUDE_DIR = "$d\claude"
+$env:REX4W_CODEX_HOME = "$d\codex"
 try {
   & "$PSScriptRoot\run-p.ps1" -Scenario pr-all -Exe $Exe -Wsl "" -TimeoutSec 570
 } finally {
-  Remove-Item Env:REX4W_GH, Env:REX4W_CLAUDE_DIR -ErrorAction SilentlyContinue
+  Remove-Item Env:REX4W_GH, Env:REX4W_CLAUDE_DIR, Env:REX4W_CODEX_HOME -ErrorAction SilentlyContinue
   Remove-Item -Recurse -Force $d -ErrorAction SilentlyContinue
 }

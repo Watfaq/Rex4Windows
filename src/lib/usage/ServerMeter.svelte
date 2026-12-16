@@ -2,15 +2,18 @@
   // The usage line under a server in the sidebar: CPU and memory meters (the
   // Claude quota is per account, so it is shown once: AccountMeter). Hover (or click)
   // opens a card with the detail: CPU history, memory, the busiest panes and
-  // Claude Code usage with quota resets.
+  // what Claude Code and Codex used in them.
   import { tick } from "svelte";
   import Icon from "../ui/Icon.svelte";
   import Spark from "./Spark.svelte";
   import { popover } from "../ui/popover.svelte";
   import { resources, HISTORY } from "./resources.svelte";
+  import KindIcon from "../ui/KindIcon.svelte";
   import { claude } from "./claude.svelte";
+  import { codex } from "./codex.svelte";
+  import { serverUse } from "./all";
   import { paneIndex } from "./panes.svelte";
-  import { fmtBytes, fmtPct, fmtTokens, fmtCost } from "./format";
+  import { costOrTokens, fmtBytes, fmtPct, fmtTokens, tokensOf } from "./format";
   import type { ServerInfo } from "../rex";
 
   type Props = { server: ServerInfo; ondashboard?: () => void; onjump?: (session: string, block: string) => void };
@@ -21,7 +24,7 @@
   const memPct = $derived(res && res.mem_total ? (res.mem_used / res.mem_total) * 100 : null);
   const now = $derived(claude.now);
   let open = $state(false);
-  const matches = $derived(open ? claude.matches(server.id) : {});
+  const uses = $derived(open ? serverUse(server.id) : {});
 
   let root = $state<HTMLElement>();
   let card = $state<HTMLElement>();
@@ -35,6 +38,7 @@
     paneIndex.stale(server.id);
     const un = resources.want(server.id);
     claude.refresh(server.id);
+    codex.refresh(server.id).catch(() => {});
     return un;
   });
 
@@ -137,11 +141,11 @@
           <div class="title">Busiest panes</div>
           <ul class="panes">
             {#each top as p (p.block)}
-              {@const cs = matches[`${server.id}|${p.session}|${p.block}`]}
+              {@const u = uses[`${server.id}|${p.session}|${p.block}`]}
               <li>
                 <button onclick={() => ((open = false), onjump?.(p.session, p.block))} title="Go to {p.sessionLabel} › {p.label} · {p.count} process{p.count === 1 ? '' : 'es'}">
                   <span class="pn">{p.sessionLabel} <span class="chev">›</span> {p.label}</span>
-                  {#if cs}<span class="pc" title="Claude Code: {fmtTokens(cs.today.input + cs.today.output + cs.today.cache_read + cs.today.cache_write)} tokens today"><Icon name="spark" size={11} />{fmtCost(cs.today.cost)}</span>{/if}
+                  {#if u}<span class="pc {u.agent.id}" data-use-pane={u.s.id} title="{u.agent.name}: {fmtTokens(tokensOf(u.s.today))} tokens today, {fmtTokens(tokensOf(u.s.totals))} in this session">{#if u.agent.id === "claude"}<Icon name="spark" size={11} />{:else}<KindIcon kind={{ brand: u.agent.id, title: u.agent.name }} size={11} />{/if}{costOrTokens(u.s.today)}</span>{/if}
                   <span class="pv">{fmtPct(p.cpu, p.cpu != null && p.cpu < 10 ? 1 : 0)}</span>
                   <span class="pv mem">{fmtBytes(p.mem)}</span>
                 </button>
@@ -383,6 +387,9 @@
     align-items: center;
     gap: 2px;
     color: var(--meter-claude);
+  }
+  .pc.codex {
+    color: var(--meter-codex);
   }
   .pv {
     width: 40px;

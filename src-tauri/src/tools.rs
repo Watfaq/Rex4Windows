@@ -88,6 +88,15 @@ fn rex_exe() -> PathBuf {
     if installed.exists() { installed.to_path_buf() } else { PathBuf::from("rex") }
 }
 
+/// The PowerShell a new terminal runs an agent in: `pwsh.exe` (7) if it is on PATH, else Windows'
+/// own. The Store's pwsh.exe is an app execution alias, which can't be opened like a file, only
+/// looked at as a link.
+#[tauri::command]
+pub fn rex_powershell() -> &'static str {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    if std::env::split_paths(&path).any(|d| d.join("pwsh.exe").symlink_metadata().is_ok()) { "pwsh.exe" } else { "powershell.exe" }
+}
+
 /// `\\.\pipe\name` as the CLI's `npipe:////./pipe/name`.
 pub fn pipe_to_npipe(pipe: &str) -> String {
     format!("npipe://{}", pipe.replace('\\', "/"))

@@ -1,12 +1,12 @@
-// The dashboard's Claude Code sessions, grouped by project so a long list stays short:
+// The dashboard's sessions of an agent, grouped by project so a long list stays short:
 // - a group per project (the session's folder, a Claude worktree counted as its project) and host,
 //   with its total, largest first;
 // - in a group, the largest sessions one per row (the top 5, any with ≥5% of the group, and any running
 //   in a pane), the rest folded into one "Others (N sessions, x%)" row;
 // - groups under 1% of everything are folded into one top-level "Others" group.
-import type { Totals, USession } from "./claude.svelte";
+import type { Totals, URow } from "./sessions";
 
-export type URow = { server: string; s: USession; pane: { session: string; block: string } | null };
+export type { URow };
 export type UGroup = {
   key: string;
   label: string;
@@ -45,23 +45,26 @@ export function groupUsage(rows: URow[]): UGroup[] {
     const k = `${r.server}|${projectDir(r.s.cwd).toLowerCase()}`;
     by.set(k, [...(by.get(k) ?? []), r]);
   }
-  const all = sum(rows).cost || 1e-12;
+  // By cost; by tokens where none of the models has a known price.
+  const priced = sum(rows).cost > 0;
+  const size = (t: Totals) => (priced ? t.cost : t.input + t.output + t.cache_read + t.cache_write);
+  const all = size(sum(rows)) || 1e-12;
   const groups: UGroup[] = [...by.entries()].map(([key, rs]) => {
-    rs.sort((a, b) => b.s.totals.cost - a.s.totals.cost || b.s.last - a.s.last);
+    rs.sort((a, b) => size(b.s.totals) - size(a.s.totals) || b.s.last - a.s.last);
     const total = sum(rs);
-    const gc = total.cost || 1e-12;
+    const gc = size(total) || 1e-12;
     const shown: URow[] = [];
     const folded: URow[] = [];
-    rs.forEach((r, i) => (i < TOP || r.s.totals.cost / gc >= MIN_ROW || r.pane ? shown : folded).push(r));
+    rs.forEach((r, i) => (i < TOP || size(r.s.totals) / gc >= MIN_ROW || r.pane ? shown : folded).push(r));
     // Folding a single session saves nothing.
     if (folded.length === 1) shown.push(folded.pop()!);
     const dir = projectDir(rs[0].s.cwd);
-    return { key, label: projectName(dir), dir, server: rs[0].server, total, share: total.cost / all, shown, folded, foldedTotal: sum(folded) };
+    return { key, label: projectName(dir), dir, server: rs[0].server, total, share: size(total) / all, shown, folded, foldedTotal: sum(folded) };
   });
-  groups.sort((a, b) => b.total.cost - a.total.cost || a.label.localeCompare(b.label));
+  groups.sort((a, b) => size(b.total) - size(a.total) || a.label.localeCompare(b.label));
   const big = groups.filter((g) => g.share >= MIN_GROUP || g.shown.some((r) => r.pane));
   const small = groups.filter((g) => !big.includes(g));
   if (small.length < 2) return groups;
   const total = small.reduce((t, g) => add(t, g.total), zero());
-  return [...big, { key: "others", label: "Others", dir: "", server: "", total, share: total.cost / all, shown: [], folded: [], foldedTotal: zero(), groups: small }];
+  return [...big, { key: "others", label: "Others", dir: "", server: "", total, share: size(total) / all, shown: [], folded: [], foldedTotal: zero(), groups: small }];
 }

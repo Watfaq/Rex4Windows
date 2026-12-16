@@ -1,6 +1,6 @@
 <script lang="ts">
   // The right panel's Changes: the uncommitted changes of the tab's panes, one group per
-  // git repository or worktree they work in (a Claude Code pane: where its conversation
+  // git repository or worktree they work in (an agent's pane: where its conversation
   // last worked, which can be a worktree; else the pane's folder), with its branch. A
   // click on a file shows its diff. Read-only git (git.rs), looked at again every 20 s
   // while shown.
@@ -98,7 +98,7 @@
   const short = (p: string) => p.replace(/\\/g, "/").split("/").filter(Boolean).slice(-2).join("/");
 </script>
 
-<p class="hint">Uncommitted changes where this tab's panes work, one group per repository or worktree. A Claude Code pane counts where its conversation works.</p>
+<p class="hint">Uncommitted changes where this tab's panes work, one group per repository or worktree. A Claude Code or Codex pane counts where its conversation works.</p>
 {#if !st.at && loading}<p class="msg">Looking…</p>{/if}
 {#each st.trees as t (t.root)}
   <section class="tree" data-changes-root={t.root}>

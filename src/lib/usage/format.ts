@@ -58,6 +58,12 @@ export function tokensOf(t: { input: number; output: number; cache_read: number;
   return t ? t.input + t.output + t.cache_read + t.cache_write : 0;
 }
 
+type Priced = { input: number; output: number; cache_read: number; cache_write: number; cost: number };
+/** Its cost; for tokens of a model whose price isn't known, `other`. */
+export const costOr = (t: Priced, other: string) => (t.cost || !tokensOf(t) ? fmtCost(t.cost) : other);
+/** Its cost, or how many tokens when their price isn't known. */
+export const costOrTokens = (t: Priced) => costOr(t, fmtTokens(tokensOf(t)));
+
 /** Offset of a time zone from UTC at instant t (ms). */
 function zoneOffset(zone: string, t: number): number {
   const parts = new Intl.DateTimeFormat("en-US", {

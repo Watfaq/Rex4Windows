@@ -9,7 +9,7 @@
 
   const KEYS: { label: string; data: string; title: string; wide?: boolean }[] = [
     { label: "Send ⏎", data: "\r", title: "Enter: send what is typed, or pick the highlighted choice", wide: true },
-    { label: "Esc", data: "\x1b", title: "Escape: interrupt Claude Code, close a menu" },
+    { label: "Esc", data: "\x1b", title: "Escape: interrupt Claude Code or Codex, close a menu" },
     { label: "Tab", data: "\t", title: "Tab: complete" },
     { label: "⇧Tab", data: "\x1b[Z", title: "Shift+Tab: Claude Code's mode (plan, auto-accept)" },
     { label: "↑", data: "\x1b[A", title: "Up" },

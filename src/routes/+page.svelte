@@ -6,7 +6,7 @@
   import TerminalPane from "$lib/TerminalPane.svelte";
   import Icon from "$lib/ui/Icon.svelte";
   import KindIcon from "$lib/ui/KindIcon.svelte";
-  import { serverKind, sessionKind, blockKind, wsl, isWslPane, wslDistroOf } from "$lib/progKinds.svelte";
+  import { serverKind, isAgent, blockKind, windowKind, wsl, isWslPane, wslDistroOf } from "$lib/progKinds.svelte";
   import IconButton from "$lib/ui/IconButton.svelte";
   import StatusDot from "$lib/ui/StatusDot.svelte";
   import EmptyState from "$lib/ui/EmptyState.svelte";
@@ -54,6 +54,7 @@
   import KeyBar from "$lib/KeyBar.svelte";
   import { prs } from "$lib/pr.svelte";
   import { autotestI } from "$lib/autotestI";
+  import { autotestO } from "$lib/autotestO";
   import { autotestT } from "$lib/autotestT";
   import { autotestW } from "$lib/autotestW";
   import { autotestPR, autotestPRProbe, autotestPRShot, autotestPRWsl } from "$lib/autotestPR";
@@ -87,6 +88,7 @@
     const s = side ?? "";
     if (panelRemembered && settings["layout.panel"] !== s) untrack(() => setSetting("layout.panel", s));
   });
+  import NewMenu, { type NewWhere } from "$lib/ui/NewMenu.svelte";
   import Menu, { type MenuItem } from "$lib/ui/Menu.svelte";
   import WindowControls from "$lib/ui/WindowControls.svelte";
   let moreOpen = $state(false);
@@ -116,6 +118,7 @@
   let templatesDlg = $state<TemplatesDialog>();
   // Prompts, a message to many panes, focus back/forward, cross-host actions.
   import ClientRequests from "$lib/ClientRequests.svelte";
+  import OpenRequests from "$lib/OpenRequests.svelte";
   import MultiRun from "$lib/MultiRun.svelte";
   import BroadcastMessage from "$lib/BroadcastMessage.svelte";
   import type { Place as BmPlace, Scope as BmScope } from "$lib/announce.svelte";
@@ -125,11 +128,15 @@
   import { autotestF } from "$lib/autotestF";
   import ServerMeter from "$lib/usage/ServerMeter.svelte";
   import AccountMeter from "$lib/usage/AccountMeter.svelte";
+  import { codex } from "$lib/usage/codex.svelte";
   import { agent } from "$lib/agent.svelte";
   import { restore } from "$lib/restore.svelte";
   import PaneUsage from "$lib/usage/PaneUsage.svelte";
   import { resources, usageCapable } from "$lib/usage/resources.svelte";
   import { claude, placeName } from "$lib/usage/claude.svelte";
+  import { panesOf } from "$lib/g/templates.svelte";
+  import { AGENTS, type AgentId } from "$lib/agents";
+  import { agentCmd, agentOptionsOn, isAgentName, startsAgent, type Program } from "$lib/agentLaunch";
   import { autotestU } from "$lib/usage/autotest-u";
   // Projects: one folder = one session (src/lib/projects).
   import OpenProject from "$lib/projects/OpenProject.svelte";
@@ -150,6 +157,7 @@
   import { autotestL } from "$lib/autotestL";
   import { autotestV } from "$lib/autotestV";
   let clientRequests = $state<ClientRequests>();
+  let openRequests = $state<OpenRequests>();
   let multiRun = $state<MultiRun>();
   let bmsg = $state<BroadcastMessage>();
   // Setting autofix.auto: the user's own PRs of this session's Claude Code panes get AutoFix by
@@ -228,20 +236,17 @@
   let distros = $state<WslDistro[]>([]);
   let tabMenu = $state(false);
   // ---- The new-tab menu (the strip's +, a session's New tab row, Ctrl+Shift+N): the focused
-  // pane's folder or a new worktree of its repository, with a terminal or Claude.
+  // pane's folder or a new worktree of its repository, with a terminal, Claude or Codex.
   let newTabOpen = $state(false);
   /** Whether the folder the menu is for is in a git repository (null: not known yet). */
   let newTabRepo = $state<boolean | null>(null);
   /** What is being made ("Making a worktree…"), shown by the strip's +. */
   let tabPending = $state("");
   const repoKnown = new Map<string, boolean>();
-  const TAB_KINDS = [
-    { kind: "here:terminal", label: "Current folder · Terminal", icon: "terminal" },
-    { kind: "here:claude", label: "Current folder · Claude", icon: "prog-agent" },
-    { kind: "worktree:terminal", label: "New worktree · Terminal", icon: "branch" },
-    { kind: "worktree:claude", label: "New worktree · Claude", icon: "prog-agent" },
-  ] as const;
-  const tabKinds = $derived(TAB_KINDS.filter((k) => newTabRepo || !k.kind.startsWith("worktree")));
+  const tabPlaces = $derived<NewWhere[]>([
+    { value: "here", label: "Current folder", icon: "folder" },
+    { value: "worktree", label: "New worktree", icon: "branch", disabled: newTabRepo === false, hint: newTabRepo === false ? "Not in a git repository" : undefined },
+  ]);
   /** The focused pane's folder as the server takes it (a WSL pane's as \\wsl.localhost\…). */
   function hereDir(): string | undefined {
     const b = activeWindow?.focused_block_id;
@@ -281,25 +286,12 @@
     }
     newTabOpen = true;
   }
-  /** Start `claude` in the tab that becomes active after `prev`. */
-  async function claudeInNewTab(prev: string | undefined) {
-    for (let t = 0; t < 15000; t += 150) {
-      const w = activeWindow;
-      if (current && w && w.window_id !== prev && w.focused_block_id) {
-        const [srv, sid, b] = [current.server, current.session_id, w.focused_block_id];
-        await new Promise((r) => setTimeout(r, 400));
-        await typeInto(srv, sid, b, "claude", true).catch((e) => notify(`Couldn't start Claude: ${e}`, "error"));
-        return;
-      }
-      await new Promise((r) => setTimeout(r, 150));
-    }
-  }
   async function pickNewTab(kind: string) {
     setSetting("tabs.newKind", kind);
     const [where, prog] = kind.split(":");
-    const prev = activeWindow?.window_id;
+    const agent = isAgentName(prog) ? prog : undefined;
     if (where === "here") {
-      await newTab(hereOptions());
+      await newTab(hereOptions(), agent);
     } else {
       if (!current || tabPending) return;
       const [srv, dir] = [current.server, hereDir()];
@@ -310,16 +302,15 @@
         if (!w) return;
         if (!w.repo) {
           notify("Not a git repository: a tab in the current folder", "info");
-          await newTab(hereOptions());
+          await newTab(hereOptions(), agent);
         } else {
-          await newTab(shellOptionsAt(w.path));
+          await newTab(shellOptionsAt(w.path), agent);
           notify(w.note ?? `Tab in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success", { key: "wt-quick" });
         }
       } finally {
         tabPending = "";
       }
     }
-    if (prog === "claude") await claudeInNewTab(prev);
   }
   let adding = $state(false);
   let newLabel = $state("");
@@ -774,6 +765,7 @@
     }
   }
 
+  const kindOf = (server: string) => servers.find((s) => s.id === server)?.kind ?? "";
   function shellBlock(extra: Record<string, unknown> = {}) {
     return { block: { flavor: SHELL, ...(Object.keys(extra).length ? { options: extra } : {}) } };
   }
@@ -832,9 +824,21 @@
     }
     return r;
   }
-  const newTab = (options: Record<string, unknown> = {}) => {
+  /** A new tab: a shell, or `agent` started as its program (a shell follows when it ends). */
+  const newTab = async (options: Record<string, unknown> = {}, agent?: AgentId) => {
     tabMenu = false;
     options = withProjectDir(options);
+    if (agent && current) {
+      const at = current;
+      try {
+        options = await agentOptionsOn(at.server, kindOf(at.server), options, agent);
+      } catch (e) {
+        notify(`Couldn't start ${AGENTS[agent].short}: ${e}`, "error");
+        return;
+      }
+      // Another session was opened meanwhile: the tab isn't for that one.
+      if (current?.server !== at.server || current.session_id !== at.session_id) return;
+    }
     const distro = (options as { wslDistro?: string }).wslDistro;
     const { wslDistro: _, ...opts } = options as Record<string, unknown> & { wslDistro?: string };
     return withWsl(distro, () => act("session.new_window", { layout: shellBlock(opts), focus: true }));
@@ -971,8 +975,9 @@
     return dir ? { ...shellOptionsAt(dir), ...options } : options;
   }
   /** Open a project folder: focus its session, or create one named after the folder that starts there (with the project's saved layout, if any). */
-  /** `at`: make the new session in another folder of the project (a worktree), with this label. */
-  async function openProject(server: string, path: string, into?: Project, fresh = false, at?: { dir: string; label: string; wt?: Omit<ProjectWorktree, "session_id"> }): Promise<string | undefined> {
+  /** `at`: make the new session in another folder of the project (a worktree), with this label.
+   * `agent`: a new session's first terminal runs it (a shell follows when it ends). */
+  async function openProject(server: string, path: string, into?: Project, fresh = false, at?: { dir: string; label: string; wt?: Omit<ProjectWorktree, "session_id"> }, agent?: AgentId): Promise<string | undefined> {
     await loadProjects();
     // As the server takes it: on This PC a Linux path is a WSL folder, on WSL C:\x is /mnt/c/x.
     try {
@@ -987,6 +992,7 @@
       await loadFolders(server, servers.find((s) => s.id === server)?.kind ?? "", sessions[server] ?? []);
       // The session used last in the folder; resh: one more, named <folder>-2, -3, …
       let s = fresh ? undefined : hostCurrent(host, sessions[server] ?? []);
+      let typeAgent = false;
       if (!s) {
         const label = at?.label ?? (fresh && hostCurrent(host, sessions[server] ?? []) ? nextLabel(host, sessions[server] ?? []) : baseName(host.path));
         const dir = at?.dir ?? host.path;
@@ -996,8 +1002,12 @@
           const r = await openProjectLayout(server, dir, project.layout, label);
           sid = r.session_id;
           if (unc) for (const b of r.blocks) wsl.byBlock[b] = unc.distro;
+          // The layout says what its panes run, so the agent is typed into the focused one (unless
+          // the layout starts one itself).
+          typeAgent = !!agent && !project.layout.windows.some((w) => panesOf(w.layout).some((p) => startsAgent(p.command)));
         } else {
-          const { wslDistro: _, ...opts } = shellOptionsAt(dir) as Record<string, unknown> & { wslDistro?: string };
+          const base = shellOptionsAt(dir);
+          const { wslDistro: _, ...opts } = (agent ? await agentOptionsOn(server, kindOf(server), base, agent) : base) as Record<string, unknown> & { wslDistro?: string };
           const r = await rex.call(server, "session.create", { label, initial_windows: [{ layout: shellBlock(opts) }] });
           sid = r.session_id;
           if (unc) for (const w of r.initial_windows ?? []) for (const b of w.block_ids ?? []) wsl.byBlock[b] = unc.distro;
@@ -1012,6 +1022,7 @@
       project.lastOpened = Date.now();
       await saveProjects();
       await openSession(server, s);
+      if (agent && typeAgent) void typeAgentHere(server, s.session_id, agent);
       return s.session_id;
     } catch (e) {
       await saveProjects().catch(() => {});
@@ -1023,15 +1034,16 @@
   // ---- New session in a worktree of its own ("+" on a project; setting projects.worktree).
   let wtDlg = $state<WorktreeDialog>();
   let wtOpen = $state(false);
-  let wtFor: { p: Project; h: ProjectHost; program?: "terminal" | "claude" } | null = null;
-  /** Start Claude Code in the session just opened: its first pane's shell gets `claude` (where
-   * the project is: This PC, WSL or the ssh server). */
-  async function startClaudeHere(server: string, sid: string) {
+  let wtFor: { p: Project; h: ProjectHost; program?: Program } | null = null;
+  const agentOf = (p: Program | undefined) => (isAgentName(p) ? p : undefined);
+  /** Type `claude` or `codex` into the focused pane of the session just opened: only for a project
+   * with a saved layout; any other session starts the agent as its terminal's program. */
+  async function typeAgentHere(server: string, sid: string, prog: AgentId) {
     for (let t = 0; t < 15000; t += 200) {
       const b = current?.server === server && current.session_id === sid ? activeWindow?.focused_block_id : null;
       if (b) {
         await new Promise((r) => setTimeout(r, 400));
-        await typeInto(server, sid, b, "claude", true).catch((e) => notify(`Couldn't start Claude: ${e}`, "error"));
+        await typeInto(server, sid, b, agentCmd(prog), true).catch((e) => notify(`Couldn't start ${AGENTS[prog].short}: ${e}`, "error"));
         return;
       }
       await new Promise((r) => setTimeout(r, 200));
@@ -1041,14 +1053,13 @@
   let pendingNew = $state<Record<string, string>>({});
   /** How long the last + took, by step (ms), for self-tests and the log. */
   let newTimings: Record<string, number> = {};
-  async function newProjectSession(p: Project, h: ProjectHost, mode: "auto" | "main" | "worktree" | "quick" = "auto", program: "terminal" | "claude" = "terminal") {
+  async function newProjectSession(p: Project, h: ProjectHost, mode: "auto" | "main" | "worktree" | "quick" = "auto", program: Program = "terminal") {
     if (mode === "quick") return quickWorktree(p, h, program);
     const want = mode === "worktree" || (mode === "auto" && settings["projects.worktree"]);
     const plain = async () => {
       const t0 = performance.now();
-      await openProject(h.server, h.path, p, true);
+      await openProject(h.server, h.path, p, true, undefined, agentOf(program));
       newTimings = { open: Math.round(performance.now() - t0) };
-      if (program === "claude" && current) await startClaudeHere(current.server, current.session_id);
     };
     if (!want) return plain();
     const info = await invoke<WtInfo>("rex_worktree_info", { server: h.server, path: h.path }).catch(() => ({ repo: false }) as WtInfo);
@@ -1060,7 +1071,7 @@
     await wtDlg?.show(h.server, h.path, p.name, info);
   }
   /** + > New worktree: no questions; the row shows at once, git runs in the background. */
-  async function quickWorktree(p: Project, h: ProjectHost, program: "terminal" | "claude") {
+  async function quickWorktree(p: Project, h: ProjectHost, program: Program) {
     if (pendingNew[p.id]) return;
     const t0 = performance.now();
     newTimings = {};
@@ -1076,15 +1087,14 @@
       const t1 = performance.now();
       if (!w.repo) {
         notify(`${p.name} isn't a git repository: a new session in its folder`, "info");
-        await openProject(h.server, h.path, p, true);
+        await openProject(h.server, h.path, p, true, undefined, agentOf(program));
       } else {
-        await openProject(h.server, h.path, p, true, { dir: w.path, label: `${baseName(h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } });
+        await openProject(h.server, h.path, p, true, { dir: w.path, label: `${baseName(h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } }, agentOf(program));
         notify(w.note ?? `Session in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success", { key: "wt-quick" });
       }
       newTimings.open = Math.round(performance.now() - t1);
       newTimings.total = Math.round(performance.now() - t0);
       console.info("new worktree session", newTimings);
-      if (program === "claude" && current) void startClaudeHere(current.server, current.session_id);
     } finally {
       delete pendingNew[p.id];
     }
@@ -1092,8 +1102,7 @@
   async function worktreeMade(w: WtMade) {
     const f = wtFor;
     if (!f) return;
-    await openProject(f.h.server, f.h.path, f.p, true, { dir: w.path, label: `${baseName(f.h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } });
-    if (f.program === "claude" && current) void startClaudeHere(current.server, current.session_id);
+    await openProject(f.h.server, f.h.path, f.p, true, { dir: w.path, label: `${baseName(f.h.path)}-${w.name}`, wt: { path: w.path, branch: w.branch, name: w.name } }, agentOf(f.program));
     notify(w.note ?? `Session in worktree ${w.name} on branch ${w.branch} (from ${w.base})`, w.note ? "warning" : "success");
   }
   /** After a worktree session ends: offer to remove the worktree only when nothing would be lost. */
@@ -1266,7 +1275,7 @@
       const srvInfo = servers.find((x) => x.id === p.server);
       // Tabs lost in a restart of the server: offer them back. (Self-tests check it themselves.)
       if (!inAutotest && !bootOnly) restore.check(p.server).catch(() => {});
-      if (!inAutotest) rexUpdates.check(servers.filter((x) => x.id === p.server), { onshow: (id) => openPanel(id) }).catch(() => {});
+      if (!inAutotest && !bootOnly) rexUpdates.check(servers.filter((x) => x.id === p.server), { onshow: (id) => openPanel(id) }).catch(() => {});
       if (srvInfo) agent.revive(srvInfo, (sessions[p.server] ?? []).map((s) => s.session_id), clientIds[p.server]);
       if (p.resumed === false) progs.loadServer(p.server, (sessions[p.server] ?? []).map((s) => s.session_id));
       if (p.resumed === false && current?.server === p.server) {
@@ -1403,6 +1412,13 @@
       await autotestT(name, report, {
         newSession, refreshSessions, sleep, act, current: () => current, activeWindow: () => activeWindow, view: () => view,
         tabTitle, blockLabel, sessionLabel, paletteActions: () => clientActions.map((a) => a.name),
+      }).catch((e) => (report.error = `${e}`));
+      await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
+      return;
+    }
+    if (name === "o-open") {
+      await autotestO(name, report, {
+        newSession, current: () => current, focusedBlock: () => activeWindow?.focused_block_id, clientId: () => clientIds.local ?? "", requests: () => openRequests!,
       }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
@@ -1626,7 +1642,7 @@
     }, 60_000);
     // Rex server updates: the newest release is read at most once a day.
     const updTimer = setInterval(() => {
-      if (!inAutotest) rexUpdates.check(servers, { onshow: (id) => openPanel(id) }).catch(() => {});
+      if (!inAutotest && !bootOnly) rexUpdates.check(servers, { onshow: (id) => openPanel(id) }).catch(() => {});
     }, 6 * 3600_000);
     // Agent forwards that ended (ssh dropped) come back.
     const agentTimer = setInterval(() => {
@@ -1694,9 +1710,15 @@
           await new Promise((r) => setTimeout(r, 30000));
           const rows = document.querySelectorAll("[data-session-row]").length;
           const side = document.querySelectorAll(".sl").length;
-          // What each session's icon is, opened or not; then which panes a message to Claude Code reaches.
+          // Which agent is known to run in each session, opened or not (its tabs' icons); then which panes a message to Claude Code reaches.
           const all = servers.flatMap((s) => (sessions[s.id] ?? []).map((x) => ({ server: s.id, label: s.label, session_id: x.session_id, name: x.label })));
-          const kinds = Object.fromEntries(all.map((x) => [x.name, sessionKind(x.server, x.session_id).brand ?? "terminal"]));
+          const kinds = Object.fromEntries(all.map((x) => [
+            x.name,
+            [...new Set([...Object.keys(procs.info), ...Object.keys(progs.apps)])]
+              .filter((k) => k.startsWith(`${x.server}|${x.session_id}|`))
+              .map((k) => blockKind(x.server, x.session_id, k.split("|")[2]))
+              .find(isAgent)?.brand ?? "terminal",
+          ]));
           const { announce } = await import("$lib/announce.svelte");
           const found = await announce.gather(all.map((x) => ({ server: x.server, label: x.label, sessions: [{ session_id: x.session_id, label: x.name }] })), true);
           const claudes = found.map((t) => `${t.sessionLabel}:${t.state}`).sort();
@@ -1716,6 +1738,7 @@
       }
       resources.start(() => servers, inAutotest);
       claude.start(() => servers, inAutotest);
+      codex.start();
       await refreshServers();
       await connectNew();
       await restoreLast();
@@ -1771,7 +1794,7 @@
         ondblclick={() => (renaming = `${srv.id}|${s.session_id}`)}
         oncontextmenu={(e) => (e.preventDefault(), (sessMenu = `${srv.id}|${s.session_id}`))}
         title="{s.session_id} · double-click to rename · right-click for more"
-        ><KindIcon kind={sessionKind(srv.id, s.session_id)} size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span>{#if wt}<span class="wtb" data-session-branch={wt.branch} title="Worktree .claude/worktrees/{wt.name}, branch {wt.branch}"><Icon name="branch" size={10} />{wt.branch}</span>{/if}{#if stuck.anyIn(srv.id, s.session_id)}<span class="stuck" data-stuck title="An agent here says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
+        ><Icon name="terminal" size={14} /><span class="sl">{s.label || s.session_id.slice(0, 8)}</span>{#if wt}<span class="wtb" data-session-branch={wt.branch} title="Worktree .claude/worktrees/{wt.name}, branch {wt.branch}"><Icon name="branch" size={10} />{wt.branch}</span>{/if}{#if stuck.anyIn(srv.id, s.session_id)}<span class="stuck" data-stuck title="An agent here says it is working, but its screen hasn't changed for a while: maybe stuck">stuck?</span>{/if}<ProgDot state={progs.ofSession(srv.id, s.session_id)} /></button
       >
       <Menu
         items={[
@@ -1882,8 +1905,9 @@
         </div>
       </form>
     {/if}
-    {#each claude.live as acc (acc.account?.uuid ?? acc.hosts.map((h) => h.server).join(","))}
-      <AccountMeter {acc} label={(id) => (id === "shell:test" ? "devbox" : serverLabel(id))} ondashboard={() => (dashOpen = true)} />
+    <!-- One box for the agents' quotas: each Claude account, and Codex's plan with the first. -->
+    {#each claude.live.length ? claude.live : [null] as acc, i (acc ? (acc.account?.uuid ?? acc.hosts.map((h) => h.server).join(",")) : "codex")}
+      <AccountMeter {acc} codex={i === 0} label={(id) => (id === "shell:test" ? "devbox" : (placeName(id) ?? serverLabel(id)))} ondashboard={() => (dashOpen = true)} />
     {/each}
     <div class="bottom">
       {#if !adding}<Button variant="subtle" icon="add" onclick={() => (adding = true)}>Add server</Button>{/if}
@@ -1937,7 +1961,7 @@
                 onclick={() => focusTab(w)}
                 ondblclick={() => (renaming = w.window_id)}
                 title="{blocksOf(w).some(isRoot) ? 'Running as root · ' : ''}Double-click to rename · drag to reorder, or onto a session to move it there"
-                ><KindIcon kind={w.focused_block_id ? blockKind(current!.server, current!.session_id, w.focused_block_id) : blockKind("", "", "")} size={14} /><span class="sl">{tabTitle(w)}</span></button
+                ><KindIcon kind={windowKind(current!.server, current!.session_id, w)} size={14} /><span class="sl">{tabTitle(w)}</span></button
               >
             {/if}
             <IconButton class="tab-x" icon="dismiss" size="sm" label="Close tab" onclick={() => closeTab(w)} />
@@ -2005,13 +2029,14 @@
         <div class="menu-wrap">
           <IconButton icon="add" label="New tab" onclick={() => openNewTabMenu()} />
           {#if tabPending}<span class="tabpend" data-tab-pending><span class="spin"></span>{tabPending}</span>{/if}
-          <Menu
-            items={tabKinds.map((k) => ({ label: k.label, icon: k.icon, checked: settings["tabs.newKind"] === k.kind, run: () => void pickNewTab(k.kind) }))}
+          <NewMenu
             open={newTabOpen}
             onclose={() => (newTabOpen = false)}
-            initial={Math.max(0, tabKinds.findIndex((k) => k.kind === settings["tabs.newKind"]))}
-            align="left"
             label="New tab"
+            places={tabPlaces}
+            last={settings["tabs.newKind"]}
+            align="left"
+            onpick={(where, prog) => void pickNewTab(`${where}:${prog}`)}
           />
           {#if current.server === "local" && distros.length}
             <IconButton icon="chevron-down" size="sm" label="New tab with…" active={tabMenu} onclick={() => (tabMenu = !tabMenu)} />
@@ -2119,6 +2144,7 @@
                       blockId={p.block_id}
                       clientId={clientIds[current.server] ?? ""}
                       focused={p.block_id === activeWindow?.focused_block_id}
+                      blockOwner={owners[p.block_id] ?? null}
                       visible={p.active && !p.hidden}
                       onsplit={(d) => (focusPane(p.block_id), split(d))}
                       onclosepane={() => act("block.close", { block_id: p.block_id, undoable: true })}
@@ -2265,7 +2291,7 @@
   defaultServer={current?.server ?? "local"}
   onopen={openProject}
 />
-<WorktreeDialog bind:this={wtDlg} bind:open={wtOpen} onmade={worktreeMade} onmain={() => wtFor && openProject(wtFor.h.server, wtFor.h.path, wtFor.p, true)} />
+<WorktreeDialog bind:this={wtDlg} bind:open={wtOpen} onmade={worktreeMade} onmain={() => wtFor && openProject(wtFor.h.server, wtFor.h.path, wtFor.p, true, undefined, agentOf(wtFor.program))} />
 <Dialog bind:open={wtGoneOpen} title="Remove the worktree too?" width={460} onclose={() => (wtGone = null)}>
   <p class="wtq" data-wt-gone={wtGone?.wt.name ?? ""}>
     Worktree <b>{wtGone?.wt.name}</b> (branch <b>{wtGone?.wt.branch}</b>) has no uncommitted changes and no commits that aren't merged, so nothing is lost. Remove the folder and the branch? (Ctrl+Shift+T can't bring the folder back.)
@@ -2276,6 +2302,7 @@
   {/snippet}
 </Dialog>
 <ClientRequests bind:this={clientRequests} servers={() => servers} />
+<OpenRequests bind:this={openRequests} servers={() => servers} />
 <MultiRun bind:this={multiRun} {servers} />
 <BroadcastMessage bind:this={bmsg} places={bmPlaces} here={() => (current ? { server: current.server, session: current.session_id } : null)} />
 {#if resumeFor}

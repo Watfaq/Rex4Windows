@@ -1,4 +1,4 @@
-// A message into Claude Code's input box and Enter, the one way for everything the app sends there
+// A message into an agent's (Claude Code's, Codex's) input box and Enter, the one way for everything the app sends there
 // (AutoFix, a broadcast, the PR view). Always straight to the server by the pane's id: no clipboard,
 // nothing that depends on which pane has the focus. Claude Code takes an Enter that comes while it
 // still handles a paste as part of it, so: the paste alone; Enter alone once the whole message is in
@@ -6,8 +6,8 @@
 // (later each time) while the box still has the message and nothing else. What is in the box is never
 // taken out again.
 import { rex } from "./rex";
-import { promptOf } from "./claudeReady";
-import { PASTED, TRUNCATED, flat, type PromptBox } from "./claudePrompt";
+import { promptOf } from "./agentReady";
+import { PASTED, TRUNCATED, flat, type PromptBox } from "./agentPrompt";
 
 type Pane = { server: string; session: string; block: string };
 

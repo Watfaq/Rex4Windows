@@ -48,7 +48,7 @@ fn note(app: &tauri::AppHandle, text: &str) {
     let Ok(dir) = app.path().app_local_data_dir() else { return };
     let at = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
     if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join("crash.log")) {
-        let _ = writeln!(f, "{}Z {text}", crate::claude_at::iso(at));
+        let _ = writeln!(f, "{}Z {text}", crate::agents::at::iso(at));
     }
 }
 

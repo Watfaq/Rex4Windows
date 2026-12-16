@@ -54,9 +54,41 @@ pub fn next_name(branches: &[String], folders: &[String]) -> String {
 async fn git_ok(r: &Runner, dir: &str, args: &[&str]) -> CmdResult<String> {
     let (out, _, err, code) = git::run(r, dir, args).await?;
     if code != 0 {
-        return Err(if err.is_empty() { format!("git {} failed ({code})", args.first().unwrap_or(&"")) } else { err.lines().last().unwrap_or(&err).trim_start_matches("fatal: ").to_string() });
+        return Err(why(args, &err, code));
     }
     Ok(text(&out))
+}
+
+fn why(args: &[&str], err: &str, code: i32) -> String {
+    if err.is_empty() { format!("git {} failed ({code})", args.first().unwrap_or(&"")) } else { err.lines().last().unwrap_or(err).trim_start_matches("fatal: ").to_string() }
+}
+
+/// `git worktree add` of `target` on the new branch `branch` from `start`. Git runs the
+/// repository's post-checkout hook once the worktree is complete and gives the hook's exit code as
+/// its own (Git LFS's hook fails where git-lfs isn't found): the worktree is there all the same,
+/// so that is a note, not an error. A checkout that fails takes its worktree away again.
+async fn add(r: &Runner, dir: &str, branch: &str, target: &str, start: &str) -> CmdResult<Option<String>> {
+    // `--no-track`: the branch is new work, not a copy of origin's default branch.
+    let args = ["worktree", "add", "--no-track", "-b", branch, target, start];
+    let (_, _, err, code) = git::run(r, dir, &args).await.map_err(|e| format!("git worktree add: {e}"))?;
+    if code == 0 {
+        return Ok(None);
+    }
+    let e = why(&args, &err, code);
+    let same = |p: &str| p.replace('\\', "/").eq_ignore_ascii_case(&target.replace('\\', "/"));
+    // Below 0 git was killed, maybe halfway.
+    if code > 0 && worktrees(r, dir).await.is_ok_and(|w| w.iter().any(|(p, _, b)| b == branch && same(p))) {
+        return Ok(Some(format!("The worktree is made, but the repository's post-checkout hook failed: {e}")));
+    }
+    Err(format!("git worktree add: {e}"))
+}
+
+/// Two notes about one worktree, as one.
+fn notes(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a}. {b}")),
+        (a, b) => a.or(b),
+    }
 }
 
 async fn worktrees(r: &Runner, dir: &str) -> CmdResult<Vec<(String, String, String)>> {
@@ -146,7 +178,7 @@ pub async fn rex_worktree_quick(state: State<'_, AppState>, server: String, path
         }
         None => "HEAD".to_string(),
     };
-    git_ok(&r, &dir, &["worktree", "add", "--no-track", "-b", &name, &target, &start]).await.map_err(|e| format!("git worktree add: {e}"))?;
+    let note = notes(note, add(&r, &dir, &name, &target, &start).await?);
     Ok(json!({"repo": true, "path": git::shown(&r, &fs, &target), "branch": name, "name": name, "base": start, "note": note}))
 }
 
@@ -191,8 +223,7 @@ pub async fn rex_worktree_add(state: State<'_, AppState>, server: String, path: 
     } else {
         "HEAD".to_string()
     };
-    // `--no-track`: the branch is new work, not a copy of origin's default branch.
-    git_ok(&r, &dir, &["worktree", "add", "--no-track", "-b", &branch, &target, &start]).await.map_err(|e| format!("git worktree add: {e}"))?;
+    let note = notes(note, add(&r, &dir, &branch, &target, &start).await?);
     Ok(json!({"path": git::shown(&r, &fs, &target), "branch": branch, "base": start, "note": note}))
 }
 
@@ -249,6 +280,37 @@ mod tests {
         assert!(!valid_name("a..b"));
         assert_eq!(next_name(&["task-1".into()], &["task-2".into()]), "task-3");
         assert_eq!(next_name(&[], &[]), "task-1");
+    }
+
+    /// A post-checkout hook that fails (Git LFS's without git-lfs) leaves a worktree to use and a
+    /// note; a failed add stays an error.
+    #[tokio::test]
+    async fn failing_hook() {
+        let t = std::env::temp_dir().join(format!("rex4w-wt-hook-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        std::fs::create_dir_all(&t).unwrap();
+        let (r, d) = (Runner::Local, t.to_string_lossy().to_string());
+        git_ok(&r, &d, &["init", "-q", "-b", "main"]).await.unwrap();
+        std::fs::write(t.join("f"), "x").unwrap();
+        git_ok(&r, &d, &["add", "f"]).await.unwrap();
+        git_ok(&r, &d, &["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", "commit", "-q", "-m", "x"]).await.unwrap();
+        std::fs::create_dir_all(t.join(".git/hooks")).unwrap();
+        let hook = t.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\necho no git-lfs >&2\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        std::fs::set_permissions(&hook, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let root = worktrees(&r, &d).await.unwrap()[0].0.clone();
+        // Absolute: a worktree's .git is a file, so the relative hooks path finds nothing there.
+        git_ok(&r, &d, &["config", "core.hooksPath", &format!("{root}/.git/hooks")]).await.unwrap();
+        let target = join(&root, "task-1");
+        let note = add(&r, &d, "task-1", &target, "HEAD").await;
+        let there = std::path::Path::new(&target).join("f").exists();
+        let again = add(&r, &d, "task-1", &join(&root, "task-2"), "HEAD").await;
+        let bad = add(&r, &d, "task-3", &join(&root, "task-3"), "nope").await;
+        let _ = std::fs::remove_dir_all(&t);
+        assert!(note.as_ref().unwrap().as_ref().unwrap().ends_with("hook failed: no git-lfs"), "{note:?}");
+        assert!(there);
+        assert!(again.is_err() && bad.is_err(), "{again:?} {bad:?}");
     }
 
     #[test]

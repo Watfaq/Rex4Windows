@@ -1,17 +1,19 @@
 // The pull request of what a pane works on:
-//  1. the PR Claude Code linked in the session running in the pane: its
-//     transcripts' pr-link records in that folder (rex_claude_prs, read where
-//     the folder is), matched to the pane by the session's title, which Claude
-//     Code also sets as the terminal title; else the usage scan's match;
+//  1. the PRs the agent's session running in the pane created or mentions: from
+//     the transcripts of that folder (rex_agent_prs, read where the folder
+//     is), matched to the pane by the session's title, which Claude Code also
+//     sets as the terminal title, else by its id (agentAt.ts), else by which
+//     was used last; else the usage scan's match;
 //  2. else `gh pr view` for the branch of the pane's folder, where the
 //     repository is (This PC, WSL, ssh; rex_pr_info).
-// A Claude-linked PR's state and checks come from `gh pr view <link>` too.
+// Such a PR's state and checks come from `gh pr view <link>` too.
 // Each folder (and link) is looked up when shown, at most once a minute. No gh,
 // not signed in or no PR: no chip; `explain` says why, for the pane menu.
 import { invoke } from "@tauri-apps/api/core";
+import { agentAt } from "./agentAt";
+import { agentIn, agentPanes, type Agent } from "./agents";
 import { procs, cleanTitle } from "./procinfo.svelte";
-import { claude, isClaudeProc } from "./usage/claude.svelte";
-import { status as progs } from "./status.svelte";
+import { claude } from "./usage/claude.svelte";
 import { isWslPane, wslDistroOf } from "./progKinds.svelte";
 import { linuxToLocal } from "./projects/paths";
 
@@ -35,17 +37,17 @@ export type Pr = {
   deletions?: number;
   /** Its checks, short (for the list's check bar). */
   runs?: PrRun[];
-  /** Where it came from: the folder's branch (gh), or the Claude Code session's link. */
-  from: "gh" | "claude";
+  /** Where it came from: the folder's branch (gh), or the agent's session. */
+  from: "gh" | "agent";
 };
-/** Why a PR is shown: its Claude Code session created it (pr-link), mentions it (count times), or it is the branch's. */
+/** Why a PR is shown: the agent's session there created it, mentions it (count times), or it is the branch's. */
 export type PrWhy = "created" | "mentioned" | "branch";
 export type PanePr = { pr: Pr; block: string; why: PrWhy; count?: number };
 /** A PR open in the large view over the tab's panes. */
 export type PrTarget = { server: string; session: string; block: string; dir: string; url: string; blocks: string[] };
 type GhOut = { repo?: boolean; branch?: string | null; pr?: Omit<Pr, "from"> | null; why?: string };
 type Info = { at: number; repo?: boolean; branch?: string | null; pr: Pr | null; why?: string };
-type ClaudeLink = { session: string; title: string; last: number; cwd?: string; prs: { number: number; url: string; why: "created" | "mentioned"; count?: number }[] };
+type AgentSession = { session: string; title: string; last: number; cwd?: string; prs: { number: number; url: string; why: "created" | "mentioned"; count?: number }[] };
 
 const TTL = 60_000;
 // Without anything before the first letter or digit (spinners, and glyphs a console mangled).
@@ -54,8 +56,10 @@ const norm = (t: string) => cleanTitle(t).replace(/^[^\p{L}\p{N}]+/u, "").replac
 class PrStore {
   /** server|dir → the branch's PR. */
   info = $state<Record<string, Info>>({});
-  /** server|dir → the PRs Claude Code linked there. */
-  links = $state<Record<string, { at: number; list: ClaudeLink[] }>>({});
+  /** server|dir|agent → its sessions there, with their PRs. */
+  links = $state<Record<string, { at: number; list: AgentSession[] }>>({});
+  /** server|session|block → the id of the session there (null: can't be told). */
+  private ids = $state<Record<string, { at: number; id: string | null }>>({});
   /** server|url → that PR's state and checks. */
   byUrl = $state<Record<string, Info>>({});
   private busy = new Set<string>();
@@ -105,100 +109,109 @@ class PrStore {
     this.once(`gh|${key}`, async () => {
       try {
         const r = await invoke<GhOut>("rex_pr_info", { server, path: dir, url: url ?? null });
-        map[key] = { at: Date.now(), repo: r.repo, branch: r.branch, pr: r.pr ? { ...r.pr, from: url ? "claude" : "gh" } : null, why: r.why };
+        map[key] = { at: Date.now(), repo: r.repo, branch: r.branch, pr: r.pr ? { ...r.pr, from: url ? "agent" : "gh" } : null, why: r.why };
       } catch (e) {
         map[key] = { at: Date.now(), pr: null, why: `${e}` };
       }
     });
   }
 
-  private claudeLinks(server: string, dir: string): ClaudeLink[] {
-    const key = `${server}|${dir}`;
+  private async readSessions(agent: Agent, server: string, dir: string) {
+    const list = await invoke<AgentSession[]>("rex_agent_prs", { agent: agent.id, server, path: dir }).catch(() => []);
+    return (this.links[`${server}|${dir}|${agent.id}`] = { at: Date.now(), list }).list;
+  }
+  private sessions(agent: Agent, server: string, dir: string): AgentSession[] {
+    const key = `${server}|${dir}|${agent.id}`;
     const have = this.links[key];
-    if (this.stale(have?.at))
-      this.once(`cl|${key}`, async () => {
-        const list = await invoke<ClaudeLink[]>("rex_claude_prs", { server, path: dir }).catch(() => []);
-        this.links[key] = { at: Date.now(), list };
-      });
+    if (this.stale(have?.at)) this.once(`cl|${key}`, async () => void (await this.readSessions(agent, server, dir)));
     return have?.list ?? [];
   }
 
-  /** Whether Claude Code runs in the pane. */
-  isClaude(server: string, session: string, block: string) {
-    const i = procs.get(server, session, block);
-    return isClaudeProc(i?.fg) || /claude/i.test(progs.get(server, session, block)?.app ?? progs.appOf(server, session, block) ?? "");
+  /** The coding agent with an input box that runs in the pane, if any. */
+  agentOf(server: string, session: string, block: string): Agent | null {
+    return agentIn(server, session, block);
   }
 
-  /** The Claude Code session running in a pane, among those of its folder: the one whose title
-   * the pane shows (Claude Code sets it as the terminal title); else, for the folder's Claude
-   * panes no title matched, the sessions no pane matched, the latest first. */
-  private claudeSession(server: string, session: string, block: string, dir: string): ClaudeLink | null {
-    const list = this.claudeLinks(server, dir);
-    if (!list.length) return null;
-    const titleOf = (s: string, b: string) => {
-      const t = procs.get(server, s, b)?.title;
-      return t ? norm(t) : "";
-    };
+  /** The agent's session running in a pane, among those of its folder: the one whose title the pane
+   * shows; else the one whose id its records give; else, for the folder's panes that tell neither,
+   * the sessions no pane matched, the latest first. */
+  private sessionIn(server: string, session: string, block: string, dir: string): AgentSession | null {
+    const agent = this.agentOf(server, session, block);
+    const list = agent ? this.sessions(agent, server, dir) : [];
+    if (!agent || !list.length) return null;
     const byTitle = (s: string, b: string) => {
-      const t = titleOf(s, b);
-      return t ? list.find((l) => l.title && norm(l.title) === t) : undefined;
+      const t = norm(procs.get(server, s, b)?.title ?? "");
+      const hits = t ? list.filter((l) => l.title && norm(l.title) === t) : [];
+      return hits.length === 1 ? hits[0] : undefined;
     };
-    const hit = byTitle(session, block);
-    if (hit) return hit;
-    // The folder's Claude panes on this server, in a steady order.
-    const panes = Object.keys(procs.info)
-      .filter((k) => k.startsWith(`${server}|`))
-      .map((k) => k.split("|"))
-      .filter(([, s, b]) => this.isClaude(server, s, b) && this.dirOf(server, s, b) === dir)
+    const byId = (s: string, b: string) => {
+      const key = `${server}|${s}|${b}`;
+      if (this.stale(this.ids[key]?.at))
+        this.once(`id|${key}`, async () => {
+          const at = await agentAt(server, s, b, TTL, false);
+          this.ids[key] = { at: Date.now(), id: at?.id ?? null };
+        });
+      const id = this.ids[key]?.id;
+      // Known, but not of this folder's: none, rather than another's.
+      return id ? (list.find((l) => l.session === id) ?? null) : undefined;
+    };
+    const sure = (s: string, b: string) => byTitle(s, b) ?? byId(s, b);
+    const hit = sure(session, block);
+    if (hit !== undefined) return hit;
+    // The folder's other panes of the agent on this server, in a steady order.
+    const panes = agentPanes(server, agent.id)
+      .map((p) => p.key.split("|"))
+      .filter(([, s, b]) => this.dirOf(server, s, b) === dir)
       .sort((a, b) => a.join("|").localeCompare(b.join("|")));
-    const taken = new Set(panes.map(([, s, b]) => byTitle(s, b)?.session).filter(Boolean));
-    const free = panes.filter(([, s, b]) => !byTitle(s, b));
-    const rest = list.filter((l) => !taken.has(l.session)).sort((a, b) => b.last - a.last);
-    const i = free.findIndex(([, s, b]) => s === session && b === block);
+    const known = panes.map(([, s, b]) => sure(s, b));
+    const rest = list.filter((l) => !known.some((k) => k?.session === l.session)).sort((a, b) => b.last - a.last);
+    const i = panes.filter((_, i) => known[i] === undefined).findIndex(([, s, b]) => s === session && b === block);
     return i >= 0 ? (rest[i] ?? null) : null;
   }
 
-  /** The Claude Code conversation running in a pane: its id, title, and the folder (as dirOf gives it) its
-   * transcripts are kept under; the folder's list is read first if it isn't yet. */
-  async conversation(server: string, session: string, block: string): Promise<{ id: string; title: string; dir: string } | null> {
-    if (!this.isClaude(server, session, block)) return null;
+  /** The conversation running in a pane: by the agent's records, else the folder's session that fits
+   * best. `dir`: the folder (as dirOf gives it) it was started in, when that is known. */
+  async conversation(server: string, session: string, block: string): Promise<{ agent: Agent; id: string; dir?: string; cwd?: string } | null> {
+    const agent = this.agentOf(server, session, block);
     const dir = this.dirOf(server, session, block);
-    if (!dir) return null;
-    const key = `${server}|${dir}`;
-    if (!this.links[key]) this.links[key] = { at: Date.now(), list: await invoke<ClaudeLink[]>("rex_claude_prs", { server, path: dir }).catch(() => []) };
-    const l = this.claudeSession(server, session, block, dir);
-    return l ? { id: l.session, title: l.title, dir } : null;
+    if (!agent || !dir) return null;
+    const at = await agentAt(server, session, block, 0, false);
+    if (!this.links[`${server}|${dir}|${agent.id}`]) await this.readSessions(agent, server, dir);
+    if (!at) {
+      const l = this.sessionIn(server, session, block, dir);
+      return l && { agent, id: l.session, dir, cwd: l.cwd };
+    }
+    const own = this.links[`${server}|${dir}|${agent.id}`]?.list.some((l) => l.session === at.id);
+    return { agent, id: at.id, dir: own ? dir : undefined, cwd: at.cwd ?? undefined };
   }
 
-  /** Where a pane works: for Claude Code, where its conversation last worked (a worktree
+  /** Where a pane works: for an agent, where its conversation last worked (a worktree
    * can differ from the terminal's folder; a Linux path in a WSL pane on This PC goes
    * through the WSL share); else the pane's folder. */
   workDir(server: string, session: string, block: string): string | null {
     const dir = this.dirOf(server, session, block);
-    if (!dir || !this.isClaude(server, session, block)) return dir;
-    const cwd = this.claudeSession(server, session, block, dir)?.cwd;
+    const cwd = dir && this.sessionIn(server, session, block, dir)?.cwd;
     // Only an absolute path (Linux, a drive, a share).
     if (!cwd || !/^(\/|[A-Za-z]:[\\/]|\\\\)/.test(cwd)) return dir;
     if (server === "local" && cwd.startsWith("/")) return linuxToLocal(cwd, wslDistroOf(block)) ?? dir;
     return cwd;
   }
 
-  /** The PRs of the pane's Claude Code session: those it created (latest first), then those it mentions. */
-  private claudePrs(server: string, session: string, block: string, dir: string | null): ClaudeLink["prs"] {
-    if (!this.isClaude(server, session, block)) return [];
-    const s = dir ? this.claudeSession(server, session, block, dir) : null;
+  /** The PRs of the pane's agent session: those it created (latest first), then those it mentions. */
+  private agentPrs(server: string, session: string, block: string, dir: string | null): AgentSession["prs"] {
+    const s = dir ? this.sessionIn(server, session, block, dir) : null;
     if (s) return s.prs;
-    const cs = claude.pane(server, session, block);
-    return cs?.pr ? [{ ...cs.pr, why: "created" }] : [];
+    const pr = claude.pane(server, session, block)?.pr;
+    return pr ? [{ ...pr, why: "created" }] : [];
   }
 
   /** Look again now (the branch changed, or a test). */
   forget(server?: string) {
-    for (const m of [this.info, this.links, this.byUrl] as Record<string, unknown>[])
+    for (const m of [this.info, this.links, this.byUrl, this.ids] as Record<string, unknown>[])
       for (const k of Object.keys(m)) if (!server || k.startsWith(`${server}|`)) delete m[k];
   }
 
-  /** The PRs of a pane: those its Claude Code session created (latest first), its branch's, then
+  /** The PRs of a pane: those its agent's session created (latest first), its branch's, then
    * those the session mentions (most often first). Looked up in the background when needed. */
   ofPane(server: string, session: string, block: string): PanePr[] {
     // Panes of tabs and sessions not shown yet: learn what runs there.
@@ -206,20 +219,20 @@ class PrStore {
     const dir = this.dirOf(server, session, block);
     const out: PanePr[] = [];
     const add = (x: PanePr) => !out.some((o) => o.pr.url === x.pr.url) && out.push(x);
-    const fromClaude = this.claudePrs(server, session, block, dir);
+    const fromAgent = this.agentPrs(server, session, block, dir);
     const full = (l: { number: number; url: string }) => {
       this.gh(server, dir ?? "~", l.url);
-      return this.byUrl[`${server}|${l.url}`]?.pr ?? { number: l.number, url: l.url, from: "claude" as const };
+      return this.byUrl[`${server}|${l.url}`]?.pr ?? { number: l.number, url: l.url, from: "agent" as const };
     };
-    for (const l of fromClaude.filter((l) => l.why === "created")) add({ pr: full(l), block, why: "created" });
-    // The branch PR of where the pane works (a Claude Code worktree has its own branch).
+    for (const l of fromAgent.filter((l) => l.why === "created")) add({ pr: full(l), block, why: "created" });
+    // The branch PR of where the pane works (an agent's worktree has its own branch).
     const work = dir ? this.workDir(server, session, block) : null;
     if (work) {
       this.gh(server, work);
       const b = this.info[`${server}|${work}`]?.pr;
       if (b) add({ pr: b, block, why: "branch" });
     }
-    for (const l of fromClaude.filter((l) => l.why === "mentioned")) add({ pr: full(l), block, why: "mentioned", count: l.count });
+    for (const l of fromAgent.filter((l) => l.why === "mentioned")) add({ pr: full(l), block, why: "mentioned", count: l.count });
     return out;
   }
 

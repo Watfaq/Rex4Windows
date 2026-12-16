@@ -9,6 +9,8 @@ import { rex, type Session } from "./rex";
 import { settings, setSetting } from "./settings.svelte";
 import { projects, worktreeOf } from "./projects/registry.svelte";
 import { joinPath } from "./projects/paths";
+import { wsl } from "./progKinds.svelte";
+import { pickNew, programsIn, ranAsProgram, startStandIn } from "./autotestAgent";
 
 type Out = Record<string, any>;
 const S = "local";
@@ -49,10 +51,10 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
   check(r, `${tag}: main session opened`, !!sid0);
   const plus = () => row(name)?.querySelector<HTMLElement>("[data-new-session]");
   /** "+", then a choice in its menu. */
-  const plusPick = async (label: string) => {
+  const plusPick = async (where: string, program: string) => {
     plus()?.click();
     const m = await until(() => q('[role=menu][aria-label="New session"]'), 5000);
-    [...(m?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim().startsWith(label))?.click();
+    pickNew(m, where, program);
   };
   /** The project's menu > New session in a worktree…: the dialog. */
   const dialogPick = async () => {
@@ -125,7 +127,7 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
 
   // + > New worktree · Terminal: no questions, a row at once, git in the background.
   const t0 = performance.now();
-  await plusPick("New worktree · Terminal");
+  await plusPick("worktree", "terminal");
   const shown = await until(() => q("[data-new-pending]"), 2000, 20);
   const shownMs = Math.round(performance.now() - t0);
   check(r, `${tag}: + > New worktree shows a row at once`, !!shown && shownMs < 500, shownMs);
@@ -148,10 +150,12 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
     document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
     document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", code: "ControlLeft", bubbles: true }));
     const tm = await until(() => q('[role=menu][aria-label="New tab"]'), 5000);
-    await until(() => (tm?.querySelectorAll("[role=menuitem]").length ?? 0) === 4, 3000);
+    await until(() => !tm?.querySelector<HTMLButtonElement>('[data-new-where="worktree"]')?.disabled, 3000);
     const items = [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
-    check(r, `${tag}: new-tab menu in a repository offers a new worktree`, items.map((x) => x.textContent?.trim()).join("|") === "Current folder · Terminal|Current folder · Claude|New worktree · Terminal|New worktree · Claude", { items: items.map((x) => x.textContent?.trim()), at: (window as any).__rexNewTabDir });
-    items[2]?.click();
+    const wtBtn = tm?.querySelector<HTMLButtonElement>('[data-new-where="worktree"]');
+    check(r, `${tag}: new-tab menu in a repository offers a new worktree, and Terminal, Claude or Codex`, !!wtBtn && !wtBtn.disabled && programsIn(tm) === "Terminal|Claude|Codex", { items: items.map((x) => x.textContent?.trim()), at: (window as any).__rexNewTabDir });
+    wtBtn?.click();
+    items[0]?.click();
     const pend = await until(() => q("[data-tab-pending]"), 2000, 20);
     check(r, `${tag}: …shown while it is made`, !!pend);
     await until(async () => (await wins()) === n0 + 1, 30000);
@@ -159,6 +163,19 @@ async function one(r: Out, tag: string, path: string, c: CtxWT) {
     const st = await invoke<{ exists: boolean }>("rex_worktree_state", { server: S, path: p4, branch: "task-4" }).catch(() => ({ exists: false }));
     check(r, `${tag}: …a tab in worktree task-4 in the same session`, (await wins()) === n0 + 1 && st.exists && c.current()?.session_id === qSid, { n: await wins(), st });
     check(r, `${tag}: …and the choice is remembered`, settings["tabs.newKind"] === "worktree:terminal");
+    // Codex, in the current folder: the tab's own program, not typed; a shell after it.
+    const inWsl = tag === "WSL";
+    const cx = await startStandIn(
+      S,
+      async () => {
+        document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "N", code: "KeyN", ctrlKey: true, shiftKey: true, bubbles: true, cancelable: true }));
+        document.body.dispatchEvent(new KeyboardEvent("keyup", { key: "Control", code: "ControlLeft", bubbles: true }));
+        pickNew(await until(() => q('[role=menu][aria-label="New tab"]'), 5000), "here", "codex");
+      },
+      inWsl ? /\S/ : /PS [^\n]*> *\s*$/,
+    );
+    check(r, `${tag}: new tab with Codex starts it as the tab's program, then a shell`, ranAsProgram(cx, inWsl ? /^wsl\.exe$/ : /^(pwsh|powershell)\.exe$/), cx);
+    if (inWsl) check(r, `${tag}: …known as a pane of its distro`, !!cx.block && cx.command?.[2] === wsl.byBlock[cx.block], cx.block && wsl.byBlock[cx.block]);
     setSetting("tabs.newKind", "here:terminal");
   }
 
@@ -203,6 +220,23 @@ export async function autotestWT(name: string, out: Out, c: CtxWT) {
     const w = scan.repos.find((x) => x.name === "wt-wsl" && x.distro);
     r.wslRan = !!w;
     if (w) await one(r, "WSL", w.path, c);
+    // + with Claude: the new session's first terminal runs it.
+    for (const [p, name, exe, prompt] of [[local, "wt-local", /^(pwsh|powershell)\.exe$/, /PS [^\n]*> *\s*$/], [w, "wt-wsl", /^wsl\.exe$/, /\S/]] as const) {
+      if (!p) continue;
+      for (const where of ["main", "worktree"]) {
+        const cl = await startStandIn(
+          S,
+          async () => {
+            row(name)?.querySelector<HTMLElement>("[data-new-session]")?.click();
+            pickNew(await until(() => q('[role=menu][aria-label="New session"]'), 5000), where, "claude");
+          },
+          prompt,
+        );
+        check(r, `${name}: + with Claude (${where}) starts it as the session's program, then a shell`, ranAsProgram(cl, exe), cl);
+        await until(() => !q("[data-new-pending]"), 5000);
+      }
+    }
+    setSetting("projects.newKind", "worktree:terminal");
     // + > Main checkout: no dialog, a session in the main checkout.
     setSetting("projects.worktree", false);
     if (local) {
@@ -210,9 +244,11 @@ export async function autotestWT(name: string, out: Out, c: CtxWT) {
       row("wt-local")?.querySelector<HTMLElement>("[data-new-session]")?.click();
       const m = await until(() => q('[role=menu][aria-label="New session"]'), 5000);
       const items = [...(m?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])];
-      check(r, "+ menu: worktree or main checkout, Terminal or Claude", items.map((x) => x.textContent?.trim()).join("|") === "New worktree · Terminal|New worktree · Claude|Main checkout · Terminal|Main checkout · Claude", items.map((x) => x.textContent?.trim()));
-      check(r, "+ menu: the last choice has the focus", document.activeElement === items[0]);
-      items[2]?.click();
+      const places = [...(m?.querySelectorAll<HTMLElement>("[data-new-where]") ?? [])];
+      check(r, "+ menu: worktree or main checkout, then Terminal, Claude or Codex", places.map((x) => x.textContent?.trim()).join("|") === "New worktree|Main checkout" && programsIn(m) === "Terminal|Claude|Codex", { places: places.map((x) => x.textContent?.trim()), items: items.map((x) => x.textContent?.trim()) });
+      check(r, "+ menu: the last choice has the focus", document.activeElement === items[0] && places[0]?.getAttribute("aria-checked") === "true");
+      places[1]?.click();
+      items[0]?.click();
       await until(() => (c.sessions()[S] ?? []).length > n, 10000);
       check(r, "+ menu > Main checkout: a session in the main checkout", !q("[data-wt-dialog]") && !worktreeOf(S, c.current()?.session_id ?? ""));
       check(r, "+ menu remembers the choice", settings["projects.newKind"] === "main:terminal");

@@ -68,7 +68,7 @@
         {/each}
       </div>
       <div class="seg">
-        <button class:sel={claudeOnly} data-bm-claude onclick={() => ((claudeOnly = true), load())}>Claude Code panes</button>
+        <button class:sel={claudeOnly} data-bm-claude title="Claude Code and Codex" onclick={() => ((claudeOnly = true), load())}>Agent panes</button>
         <button class:sel={!claudeOnly} data-bm-everyone onclick={() => ((claudeOnly = false), load())}>All terminal panes</button>
       </div>
     </div>
@@ -76,13 +76,13 @@
       {#if loading}
         <div class="dim">Looking for panes…</div>
       {:else if !targets.length}
-        <div class="dim" data-bm-none>No {claudeOnly ? "Claude Code " : ""}panes there.</div>
+        <div class="dim" data-bm-none>No {claudeOnly ? "Claude Code or Codex " : ""}panes there.</div>
       {:else}
         {#each targets as t (`${t.server}|${t.session}|${t.block}`)}
           <label class="t" data-bm-row={t.block}>
             <input type="checkbox" bind:checked={t.on} disabled={t.result === "sent" || t.result === "queued"} />
             <span class="where">{t.serverLabel} · {t.sessionLabel} · {t.pane}</span>
-            <span class="st st-{t.state}">{t.claude ? "Claude · " : ""}{announce.stateText(t)}</span>
+            <span class="st st-{t.state}">{t.agent ? `${t.agent.short} · ` : ""}{announce.stateText(t)}</span>
             {#if t.result}<span class="res {t.result}" data-bm-result={t.result}>{resultText(t)}</span>{/if}
             {#if t.result === "queued" && !t.asking}<button class="cx" data-bm-now title="Interrupt what it is doing (Esc) and send" onclick={(e) => (e.preventDefault(), announce.sendNow(t))}>Send now</button>{/if}
             {#if t.result === "queued"}<button class="cx" data-bm-cancel onclick={(e) => (e.preventDefault(), announce.cancel(t))}>Cancel</button>{/if}
@@ -95,10 +95,10 @@
     {/if}
     <label class="force">
       <input type="checkbox" bind:checked={force} data-bm-force />
-      <span>Interrupt Claude Code that is working (Esc), then send at once</span>
+      <span>Interrupt an agent that is working (Esc), then send at once</span>
     </label>
     <div class="dim">
-      Goes as text and Enter. {force ? "A running turn is stopped where it is; its background tasks go on." : "A Claude Code in the middle of a turn gets it when the turn ends; background tasks don't hold it up."} One that is asking you something always waits for your answer; one with an unsent draft in its input box is skipped.
+      Goes as text and Enter. {force ? "A running turn is stopped where it is; its background tasks go on." : "An agent in the middle of a turn gets it when the turn ends; background tasks don't hold it up."} One that is asking you something always waits for your answer; one with an unsent draft in its input box is skipped.
     </div>
   </div>
   {#snippet footer()}

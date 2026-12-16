@@ -71,9 +71,11 @@
   --dot-err: #ff6b77;
   --dot-off: #8a8a8a;
 
-  /* Usage meters: CPU uses the accent; memory and Claude Code have their own hues. */
+  /* Usage meters: CPU uses the accent; memory and Claude Code have their own hues; Codex is
+     black or white, as OpenAI's own mark is. */
   --meter-mem: #b794f6;
   --meter-claude: #e8916f;
+  --meter-codex: var(--text-1);
   --meter-track: rgba(255, 255, 255, 0.1);
 }
 
@@ -179,6 +181,7 @@
   --dot-off: #9e9e9e;
   --meter-mem: #8661c5;
   --meter-claude: #c4603d;
+  --meter-codex: var(--text-1);
   --meter-track: rgba(0, 0, 0, 0.09);
 
   --shadow-flyout: 0 0 0 0.5px rgba(0, 0, 0, 0.06), 0 8px 24px rgba(0, 0, 0, 0.12);

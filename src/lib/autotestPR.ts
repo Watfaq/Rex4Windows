@@ -7,8 +7,8 @@
 // (comment, approve, re-run failed, check out in the pane, merge). Nothing
 // when there is no PR, and why. Then the key bar. Only a session it makes on
 // the throwaway test server.
-import { promptOf } from "./claudeReady";
-import { clean, mine, pasteAndEnter } from "./claudeSend";
+import { agentTurn, promptOf } from "./agentReady";
+import { clean, mine, pasteAndEnter } from "./agentSend";
 import { tailText } from "./termText";
 import { touch, forget } from "./presence";
 import { invoke } from "@tauri-apps/api/core";
@@ -317,13 +317,13 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
     autofix.most = 1000;
     check(r, "autofix: off at first", q("[data-autofix]")?.getAttribute("data-autofix") === "off" && !autofix.isOn(U42));
     // No Claude pane in the tab: the switch says so (it used to do nothing).
-    const realIs = prs.isClaude.bind(prs);
-    prs.isClaude = (() => false) as typeof prs.isClaude;
+    const realIs = prs.agentOf.bind(prs);
+    prs.agentOf = () => null;
     await tick();
     click("[data-autofix-toggle]");
-    await until(() => /No Claude Code pane/.test(q("[data-autofix-why]")?.textContent ?? ""), 5000);
-    check(r, "autofix: without a Claude pane it says why", !autofix.isOn(U42) && /No Claude Code pane/.test(q("[data-autofix-why]")?.textContent ?? "") && !q<HTMLInputElement>("[data-autofix-toggle]")?.checked, q("[data-autofix-why]")?.textContent);
-    prs.isClaude = realIs;
+    await until(() => /No Claude Code or Codex pane/.test(q("[data-autofix-why]")?.textContent ?? ""), 5000);
+    check(r, "autofix: without a Claude pane it says why", !autofix.isOn(U42) && /No Claude Code or Codex pane/.test(q("[data-autofix-why]")?.textContent ?? "") && !q<HTMLInputElement>("[data-autofix-toggle]")?.checked, q("[data-autofix-why]")?.textContent);
+    prs.agentOf = realIs;
     await tick();
     check(r, "autofix: no ask-first choice any more", !q("[data-autofix-mode]") && ![...document.querySelectorAll("option")].some((o) => /Ask first/i.test(o.textContent ?? "")));
     click("[data-autofix-toggle]");
@@ -426,7 +426,7 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
       const text = async () => (await screen(sid, bf)).replace(/\n/g, "");
       await c.sleep(2000);
       await put(`cls; node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Ready" s-ready bg\r`);
-      await until(() => prs.isClaude(S, sid, bf), 15000);
+      await until(() => prs.agentOf(S, sid, bf)?.id === "claude", 15000);
       await until(async () => /1 shell/.test(await text()), 8000);
       const w = autofix.get(U42)!;
       const was = { block: w.block, picked: w.picked, conv: w.conv };
@@ -474,7 +474,7 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
       const logs = () => autofix.get(U42)?.log.map((l) => l.text).join("|") ?? "";
       await c.sleep(1500);
       await rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: b2, args: { data: `cd $env:TEMP\\rex4w-test-pr\\withpr; node $env:TEMP\\rex4w-test-pr\\claude-code\\cli.js "Compare the speed" s60\r` } });
-      const both = await until(() => prs.isClaude(S, sid, b2), 15000);
+      const both = await until(() => prs.agentOf(S, sid, b2)?.id === "claude", 15000);
       check(r, "route: a second tab with Claude Code", !!both && !!b2 && b2 !== b, { b2 });
       const whyOf = (bl: string) => prs.ofPane(S, sid, bl).find((p) => p.pr.url === U42)?.why;
       const linked = await until(() => whyOf(b2) === "created" && prs.ofPane(S, sid, b2).find((p) => p.pr.url === U42)?.pr.state === "OPEN", 15000);
@@ -559,7 +559,7 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
       const unsure = await autofix.send(U42, true);
       check(r, "route: when it can't be told which conversation is there, nothing is sent", !unsure && !!w.pending && autofix.isOn(U42) && !!w.hold && !/UNSURE/.test((await flat(b)) + (await flat(b2))), w.hold);
       // Another conversation in that pane, even one that created the PR as well: paused, sent nowhere.
-      autofix.at = async () => ({ id: "another", created: [U42], typed: 0 });
+      autofix.at = async () => ({ id: "another", created: [U42], typed: 0, cwd: null });
       const sent2 = await autofix.send(U42, true);
       await c.sleep(1000);
       check(r, "route: another conversation in the pane: it pauses and sends to no pane", !sent2 && !autofix.isOn(U42) && /Paused: another conversation/.test(logs()) && !/UNSURE/.test((await flat(b)) + (await flat(b2))), autofix.get(U42)?.log.slice(-2));
@@ -734,6 +734,69 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
       (autofix as any).save();
     }
 
+    // Codex, by the same code: its own session file says which conversation is in the pane, which PR it
+    // created and where it works. Another of the folder, written to later, isn't taken for it.
+    {
+      const U79 = "https://github.com/example/repo/pull/79", CX = "01a27000-0000-7000-8000-00000000c0de";
+      const nw = await rex.call<any>(S, "session.new_window", { session_id: sid, layout: { block: { flavor: SHELL, options: {} } }, focus: false });
+      const bx: string = nw.block_ids?.[0];
+      const put = (data: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid, block_id: bx, args: { data } });
+      const flat = async (bl: string) => (await screen(sid, bl)).replace(/\n/g, "");
+      await c.sleep(1500);
+      await put(`cd $env:TEMP\\rex4w-test-pr\\withpr; node $env:TEMP\\rex4w-test-pr\\node_modules\\@openai\\codex\\cli.js "withpr" ${CX}\r`);
+      const there = await until(() => prs.agentOf(S, sid, bx)?.id === "codex", 15000);
+      check(r, "codex: its pane is known", !!there, procs.get(S, sid, bx));
+      await until(() => flat(bx).then((x) => /shortcuts/.test(x)), 8000);
+      const at = await autofix.at(S, sid, bx);
+      check(r, "codex: the conversation in its pane, the PR it created, when it was written to", at?.id === CX && at.created.join() === U79 && at.typed === Date.parse("2026-12-08T10:00:00Z") && /\\wt$/.test(at.cwd ?? ""), at);
+      const rowsX = () => prs.ofPane(S, sid, bx).map((p) => `${p.pr.number}:${p.why}`).join();
+      const listed = await until(() => /79:created.*93:mentioned/.test(rowsX()), 15000);
+      check(r, "codex: PRs it created and mentions, from its session file, not the other session's", !!listed && !/94|92/.test(rowsX()), { rows: rowsX(), ids: (prs as any).ids });
+      const dirX = prs.workDir(S, sid, bx);
+      check(r, "codex: changes are those of the folder it works in", /rex4w-test-pr\\wt$/i.test(dirX ?? ""), dirX);
+      const back = await (restore as any).pane(S, sid, bx, undefined);
+      check(r, "codex: what comes back after a restart is that very conversation, in its folder", back.agent?.kind === "codex" && back.agent.id === CX && /\\wt$/.test(back.agent.dir ?? ""), back);
+      const pick = await autofix.choose(S, sid, U79, [b, bx]);
+      check(r, "codex: AutoFix finds the pane that created the PR", "block" in pick && pick.block === bx && pick.conv === CX && !pick.picked, pick);
+      const meWas = prs.me[S];
+      prs.me[S] = "octo";
+      setSetting("autofix.auto", true);
+      await until(() => prs.ofPane(S, sid, bx).find((p) => p.pr.url === U79)?.pr.state === "OPEN", 15000);
+      await autofix.autoOn(S, sid, [bx]);
+      const w = await until(() => autofix.get(U79), 5000);
+      check(r, "codex: its own PR gets AutoFix by itself, to that pane", w?.block === bx && w.conv === CX && w.agent === "codex", w);
+      setSetting("autofix.auto", false);
+      prs.me[S] = meWas;
+      if (w) {
+        autofix.stop();
+        const find = (name: string) => (w.pending = { head: `AutoFix for PR #79 ${name}`, parts: ["codex test"], what: [name], at: Date.now() });
+        find("CODEX-ONE");
+        const ok = await autofix.send(U79, true);
+        check(r, "codex: what AutoFix found is sent there, and only there", ok && !w.pending && /SENT "AutoFix for PR #79 CODEX-ONE/.test(await flat(bx)) && !/CODEX-ONE/.test(await flat(b)), { s: (await flat(bx)).slice(-400), log: w.log.slice(-3) });
+        const pane = { server: S, session: sid, block: bx };
+        await put("\x05");
+        await c.sleep(400);
+        const busy = await agentTurn(pane);
+        await put("\x06");
+        await c.sleep(400);
+        check(r, "codex: a running turn is seen, and its end", busy === "working" && (await agentTurn(pane)) === "ready", busy);
+        await put("\x01");
+        await c.sleep(400);
+        find("CODEX-DRAFT");
+        const no = await autofix.send(U79, true);
+        check(r, "codex: not into an unsent draft", !no && !!w.draft && !!w.pending && !/CODEX-DRAFT/.test(await flat(bx)), { log: w.log.slice(-2) });
+        await put("\x03");
+        await until(() => !prs.agentOf(S, sid, bx), 15000);
+        const gone = await autofix.send(U79, true);
+        check(r, "codex: not once it ended", !gone && !autofix.isOn(U79) && /Codex isn't running/.test(w.paused ?? ""), w.paused);
+        delete autofix.watches[U79];
+        autofix.start();
+      }
+      await rex.call(S, "session.close_window", { session_id: sid, window_id: nw.window_id ?? nw.window?.window_id }).catch(() => {});
+      await rex.call(S, "session.focus_block", { session_id: sid, block_id: b }).catch(() => {});
+      await c.sleep(500);
+    }
+
     // The list's right-click menu, with Claude in the tab: unresolved review comments to Claude (pasted, no Enter).
     const labels = await menuLabels("42");
     r.menu = labels;
@@ -775,6 +838,9 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
     await menuConfirm(true);
     await until(() => q("[data-pr-group='open'] [data-pr-row='42']"), 10000);
     check(r, "menu: ready for review", !!q("[data-pr-group='open'] [data-pr-row='42']"));
+    // AutoFix stops for a closed PR: not looked at while it is closed here, the rest needs it on.
+    const every = autofix.every;
+    autofix.every = 1e12;
     await menuPick("42", "Close PR…");
     await menuConfirm(true);
     await until(() => q("[data-pr-group='closed']"), 10000);
@@ -785,6 +851,7 @@ export async function autotestPR(name: string, out: Out, c: Ctx) {
     await menuConfirm(true);
     await until(() => q("[data-pr-group='open'] [data-pr-row='42']"), 10000);
     check(r, "menu: reopen", !!q("[data-pr-group='open'] [data-pr-row='42']"));
+    autofix.every = every;
     const tabsBefore = c.activeWindow()?.window_id;
     await menuPick("42", "Check out in a new tab…");
     await menuConfirm(true);
@@ -1000,18 +1067,19 @@ export async function autotestPRProbe(out: Out, sleep: (ms: number) => Promise<u
     const panes = t.blocks.map((b) => {
       const i = procs.get(S, t.session, b);
       const dir = prs.dirOf(S, t.session, b);
-      const links = dir ? prs.links[`${S}|${dir}`] : undefined;
+      const agent = prs.agentOf(S, t.session, b);
+      const links = dir && agent ? prs.links[`${S}|${dir}|${agent.id}`] : undefined;
       return {
         block: b.slice(-6),
         fg: i?.fg?.name,
         pwd: i?.pwd?.path,
         title: i?.title,
         status: status.get(S, t.session, b),
-        isClaude: (prs as any).isClaude(S, t.session, b),
+        agent: agent?.id,
         dir,
         work: prs.workDir(S, t.session, b),
-        claudeSessions: links ? links.list.map((l) => `${l.title} (${l.prs.length})`) : "not loaded",
-        matched: dir ? (prs as any).claudeSession(S, t.session, b, dir)?.title ?? null : null,
+        sessions: links ? links.list.map((l) => `${l.title} (${l.prs.length})`) : "not loaded",
+        matched: dir ? (prs as any).sessionIn(S, t.session, b, dir)?.title ?? null : null,
         branch: dir ? prs.info[`${S}|${dir}`] : undefined,
         explain: prs.explain(S, t.session, b),
       };

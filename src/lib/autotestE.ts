@@ -1,11 +1,11 @@
 // Self-tests for the agent dashboard, smart titles, attached clients and theme
-// sync: REX4W_AUTOTEST=e-titles | e-dash | e-clients | e-theme | e-all.
+// sync: REX4W_AUTOTEST=e-titles | e-dash | e-clients | e-size | e-theme | e-all.
 // Run against a throwaway server (REX_PIPE). e-clients (and e-all) need the
 // second-client helper running: `cargo run --example second_client --
 // rex4w-test-e-clients` (it waits for the session). Sessions are labeled
 // rex4w-test-e-* and destroyed at the end.
 import { CLAUDE_FAKE } from "./autotestFake";
-import { promptBox } from "./claudePrompt";
+import { promptBox } from "./agentPrompt";
 import { announce } from "./announce.svelte";
 import { tick } from "svelte";
 import { invoke } from "@tauri-apps/api/core";
@@ -18,7 +18,9 @@ import type TerminalPane from "./TerminalPane.svelte";
 import { blockKind, isWslPane, wsl } from "./progKinds.svelte";
 import { leaves } from "./rex";
 import { copies } from "./termclip";
-import { restore, resumeDir, panesOf, missingWindows, type SNode } from "./restore.svelte";
+import { restore, resumeDir, panesOf, missingWindows, agentOfPane, conversations, toLayout, type SNode } from "./restore.svelte";
+import { prs } from "./pr.svelte";
+import { AGENTS } from "./agents";
 import { tabOrigin } from "./tabOrigin.svelte";
 import { toasts, dismiss, notify } from "./notify.svelte";
 import { rexUpdates, parseManifest, cmpVersion, upgradeHow } from "./rexUpdates.svelte";
@@ -202,6 +204,82 @@ async function clientsTest(c: CtxE, out: Out) {
       r.ownerAtStartIsMe && r.otherAttached && r.badgeCount === "1" && r.ownerIsOther && r.ownerBadge &&
       r.termSizeWhileOther === "100x30" && r.ownerBackToMe && r.badgeGone && size.owner === me && r.termSizeAfter === `${size.columns}x${size.rows}` &&
       `${size.columns}x${size.rows}` !== "100x30";
+  } finally {
+    await destroy(c, sid);
+  }
+}
+
+/** Back from a phone: whose size a terminal has (examples/phone_client.rs is the phone). */
+async function sizeTest(c: CtxE, out: Out) {
+  const r: Out = {};
+  out.size = r;
+  const LABEL = "rex4w-test-e-size";
+  await c.newSession(c.server, LABEL);
+  const sid = c.current()!.session_id;
+  try {
+    const block = c.activeWindow()!.focused_block_id!;
+    const first = c.activeWindow()!.window_id;
+    await until(() => !!(window as any).__rexTerms?.[block], 8000);
+    const term = (window as any).__rexTerms[block];
+    await c.sleep(2500);
+    const here = () => `${term.cols}x${term.rows}`;
+    const there = async () => {
+      const s = await rex.call(c.server, "com.superlogical.terminal.size", { session_id: sid, block_id: block, args: {} });
+      return `${s.columns}x${s.rows} ${s.owner === c.clientId() ? "me" : s.owner ? "phone" : "nobody"}`;
+    };
+    let n = 0;
+    const phone = async (cmd: string) => {
+      await rex.call(c.server, "session.set_label", { session_id: sid, label: `${LABEL} ${++n} ${cmd}` });
+      await c.sleep(2000);
+    };
+    const at = async () => `${here()} | ${await there()}`;
+    const mine = here();
+    const back = `${mine} | ${mine} me`;
+    const away = "50x20 | 50x20 phone";
+    r.start = await at();
+    // The phone takes it: this view follows, and doesn't take it back by itself.
+    await phone("take 50x20");
+    r.taken = await at();
+    // The phone leaves: the server gives the block back, at this window's size.
+    await phone("leave");
+    r.phoneLeft = await at();
+    // The phone keeps it, and this window gets focus.
+    await phone("take 50x20");
+    r.taken2 = await at();
+    window.dispatchEvent(new Event("focus"));
+    await c.sleep(1200);
+    r.windowFocus = await at();
+    // The phone keeps it, and a key is typed here.
+    await phone("take 50x20");
+    r.taken3 = await at();
+    const key = { key: "q", code: "KeyQ", bubbles: true };
+    term.textarea.dispatchEvent(new KeyboardEvent("keydown", key));
+    term.textarea.dispatchEvent(new KeyboardEvent("keyup", key));
+    await c.sleep(1200);
+    r.typed = await at();
+    const line = term.buffer.active.getLine(term.buffer.active.baseY + term.buffer.active.cursorY)?.translateToString(true) ?? "";
+    r.keyArrived = /q/.test(line.slice(-40));
+    // The phone moves between tabs: the active tab is shared, but nobody is at this window.
+    await c.act("session.new_window", { layout: { block: { flavor: SHELL } } });
+    await until(() => c.activeWindow()?.window_id !== first, 8000);
+    await c.sleep(3500);
+    await phone("take 50x20");
+    await rex.call(c.server, "session.focus_window", { session_id: sid, window_id: first });
+    await c.sleep(1500);
+    r.phoneTab = await at();
+    // A click here, and then it stays.
+    document.body.dispatchEvent(new PointerEvent("pointerdown", { bubbles: true }));
+    await c.sleep(1000);
+    r.click = await at();
+    const seen = new Set<string>();
+    for (let i = 0; i < 20; i++) {
+      seen.add(await at());
+      await c.sleep(100);
+    }
+    r.stays = [...seen];
+    r.pass =
+      mine !== "50x20" && r.start === back && r.taken === away && r.phoneLeft === back && r.taken2 === away && r.windowFocus === back &&
+      r.taken3 === away && r.typed === back && r.keyArrived && r.phoneTab === away && r.click === back && seen.size === 1;
   } finally {
     await destroy(c, sid);
   }
@@ -398,7 +476,7 @@ async function copyTest(c: CtxE, out: Out) {
 /** Tabs back after a restart: a session's tabs (a split with its ratio, a pane's folder and a window
  * name) are remembered; the server "restarts" (its tabs closed, the remembered instance changed); the
  * check offers them; the restore makes them again in the same session, and types `claude --resume <id>`
- * into the pane a Claude Code conversation ran in. Then the same for a session that is gone. */
+ * into the pane a Claude Code conversation ran in, `codex resume <id>` into the one a Codex one ran in. Then the same for a session that is gone. */
 async function restoreTest(c: CtxE, out: Out) {
   const r: Out = {};
   out.restore = r;
@@ -408,6 +486,8 @@ async function restoreTest(c: CtxE, out: Out) {
   const blocks = () => (c.activeWindow()?.layers ?? []).flatMap((l) => leaves(l.layout).map((x) => x.block_id));
   const C = claude as any;
   const realPane = C.pane;
+  const realConv = prs.conversation;
+  const CX = "01a27000-0000-7000-8000-00000000c0de";
   const CONV = "11111111-2222-4333-8444-555555555555";
   const fmt = async (s: string, b: string) => JSON.stringify(await rex.call(c.server, "com.superlogical.terminal.format", { session_id: s, block_id: b, args: {} }).catch((e) => `${e}`));
   try {
@@ -424,13 +504,17 @@ async function restoreTest(c: CtxE, out: Out) {
     // The second pane "runs" a Claude Code conversation kept under C--Windows.
     C.pane = (server: string, session: string, block: string) =>
       session === sid && block === p2 ? { id: CONV, cwd: "C:\\Windows", file: "C:/Users/x/.claude/projects/C--Windows/" + CONV + ".jsonl" } : realPane.call(claude, server, session, block);
+    prs.conversation = async (server, session, block) =>
+      session === sid && block === p1 ? { agent: AGENTS.codex, id: CX, cwd: "C:\\Windows" } : realConv.call(prs, server, session, block);
     await restore.snapshot(c.server);
     const snap = restore.read(c.server);
     const mine = snap?.sessions.find((s) => s.id === sid);
     const lay = mine?.windows[0]?.layout as any;
     r.snapWindow = mine?.windows[0]?.label;
     r.snapPanes = mine ? panesOf(mine.windows[0].layout) : null;
-    r.snapshot = !!mine && mine.windows.length === 1 && mine.windows[0].label === "restore-me" && !!lay?.split && lay.split.direction === "horizontal" && (r.snapPanes as any[])[1]?.cwd === "C:\\Windows" && (r.snapPanes as any[])[1]?.claude?.id === CONV && (r.snapPanes as any[])[1]?.claude?.dir === "C:\\Windows";
+    r.snapshot = !!mine && mine.windows.length === 1 && mine.windows[0].label === "restore-me" && !!lay?.split && lay.split.direction === "horizontal" && (r.snapPanes as any[])[1]?.cwd === "C:\\Windows" && JSON.stringify((r.snapPanes as any[]).map((p) => p.agent)) === JSON.stringify([{ kind: "codex", id: CX, dir: "C:\\Windows" }, { kind: "claude", id: CONV, dir: "C:\\Windows" }]);
+    // What versions before kept.
+    r.oldSnapshots = agentOfPane({ claude: { id: CONV, dir: "C:\\x" } })?.id === CONV && agentOfPane({ codex: true })?.kind === "codex" && !agentOfPane({ cwd: "C:\\x" }) && (toLayout({ pane: { claude: { id: CONV, dir: "C:\\x" } } }) as any).block.options.cwd === "C:\\x" && conversations(["claude", "codex"]) === "2 agent conversations" && conversations(["codex"]) === "1 Codex conversation";
     const ratio = lay?.split?.ratio;
     // The "restart": the tabs are gone and the server is another instance.
     // (As after a restart the session stays, with no tabs; here the app would end it with its last tab.)
@@ -447,8 +531,8 @@ async function restoreTest(c: CtxE, out: Out) {
     r.offered = pend.some((s) => s.id === sid && s.exists && s.windows.length === 1);
     restore.pending[c.server] = pend.filter((s) => s.id === sid);
     (window as any).__rexRestoreDelay = 3000;
-    // A stand-in for claude, so no real Claude Code starts here.
-    (window as any).__rexResumeCmd = "Write-Output claude-resume";
+    // Only printed, so no real agent starts here.
+    (window as any).__rexResumeCmd = "Write-Output RESUME ";
     const done = await restore.restore(c.server);
     r.restoredInto = done[0] === sid;
     const v = await rex.call<View>(c.server, "session.view", { session_id: sid });
@@ -456,14 +540,16 @@ async function restoreTest(c: CtxE, out: Out) {
     const t2 = w2?.layers.find((l) => l.kind === "tiled") ?? w2?.layers[0];
     const nb = leaves(t2?.layout ?? null).map((x) => x.block_id);
     r.layout = (v.windows ?? []).length === 1 && w2?.label === "restore-me" && t2?.layout?.split?.direction === "horizontal" && Math.abs((t2?.layout?.split?.ratio ?? 0) - (ratio ?? 0.5)) < 0.02 && nb.length === 2;
-    r.typed = await (async () => { for (let i = 0; i < 60; i++) { if (/claude-resume\s*11111111-2222-4333\s*-8444/.test((await fmt(sid!, nb[1])).replace(/\\n/g, ""))) return true; await c.sleep(250); } return false; })();
+    r.typed = await (async () => { for (let i = 0; i < 60; i++) { if (/RESUME\s*claude\s*--resume\s*11111111-2222-4333\s*-8444/.test((await fmt(sid!, nb[1])).replace(/\\n/g, ""))) return true; await c.sleep(250); } return false; })();
     r.inFolder = await (async () => { for (let i = 0; i < 40; i++) { if (/C:\\\\Windows>/.test(await fmt(sid!, nb[1]))) return true; await c.sleep(250); } return false; })();
     r.writeErrors = restore.errors;
     r.screen2 = (await fmt(sid!, nb[1])).slice(-600);
-    r.firstPaneNoResume = !(await fmt(sid!, nb[0])).includes("claude-resume");
+    r.screen1 = (await fmt(sid!, nb[0])).slice(-600);
+    r.typedCodex = /RESUME\s*codex\s*resume\s*01a27000-0000-7000\s*-8000/.test((r.screen1 as string).replace(/\\n/g, "")) && !/--resume|--last/.test(r.screen1 as string);
     r.pendingCleared = !restore.pending[c.server]?.length;
     // A session that is gone comes back under its name.
     C.pane = realPane;
+    prs.conversation = realConv;
     await restore.snapshot(c.server);
     await rex.call(c.server, "session.destroy", { session_id: sid });
     fake(restore.read(c.server));
@@ -479,9 +565,10 @@ async function restoreTest(c: CtxE, out: Out) {
     // Same instance again: nothing offered.
     await restore.check(c.server, { auto: false });
     r.quietAfter = !restore.pending[c.server]?.length;
-    r.pass = r.resumeDir && r.snapshot && r.keptWhileUnchecked && r.offered && r.restoredInto && r.layout && r.typed && r.inFolder && r.firstPaneNoResume && r.pendingCleared && r.goneOffered && r.recreated && r.quietAfter;
+    r.pass = r.resumeDir && r.snapshot && r.keptWhileUnchecked && r.offered && r.restoredInto && r.layout && r.typed && r.inFolder && r.typedCodex && r.oldSnapshots && r.pendingCleared && r.goneOffered && r.recreated && r.quietAfter;
   } finally {
     C.pane = realPane;
+    prs.conversation = realConv;
     setSetting("session.endWithLastTab", true);
     delete (window as any).__rexRestoreDelay;
     delete (window as any).__rexResumeCmd;
@@ -1053,6 +1140,7 @@ export async function autotestE(name: string, out: Out, c: CtxE) {
   if (want("theme")) await themeTest(c, out).catch((e) => (out.themeError = `${e}`));
   if (want("dash")) await dash(c, out).catch((e) => (out.dashError = `${e}`));
   if (want("clients")) await clientsTest(c, out).catch((e) => (out.clientsError = `${e}`));
+  if (want("size")) await sizeTest(c, out).catch((e) => (out.sizeError = `${e}`));
   if (want("kinds")) await kinds(c, out).catch((e) => (out.kindsError = `${e}`));
   if (want("restore")) await restoreTest(c, out).catch((e) => (out.restoreError = `${e}`));
   if (want("restore")) await restoreKept(c, out).catch((e) => (out.restoreKeptError = `${e}`));
@@ -1063,6 +1151,6 @@ export async function autotestE(name: string, out: Out, c: CtxE) {
   if (want("bcast")) await bcastTest(c, out).catch((e) => (out.bcastError = `${e}`));
   // Uses the real clipboard: only when asked for by name.
   if (name === "e-copy") await copyTest(c, out).catch((e) => (out.copyError = `${e}`));
-  const parts = ["titles", "theme", "dash", "clients", "kinds", "notify", "ime", "bcast", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);
+  const parts = ["titles", "theme", "dash", "clients", "size", "kinds", "notify", "ime", "bcast", ...(name === "e-copy" ? ["copy"] : [])].filter((n) => want(n) || n === "copy").map((n) => (out[n === "clients" ? "clients" : n] as any)?.pass);
   out.pass = parts.length > 0 && parts.every(Boolean);
 }

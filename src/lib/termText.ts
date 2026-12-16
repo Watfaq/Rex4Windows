@@ -76,7 +76,7 @@ export async function typeInto(server: string, session: string, block: string, t
   }
 }
 
-/** A message and Enter into a pane that isn't Claude Code's (that: claudeSend.ts), straight to the
+/** A message and Enter into a pane without an agent (with one: agentSend.ts), straight to the
  * server by its id. */
 export async function sendMessage(server: string, session: string, block: string, text: string) {
   const ids = { session_id: session, block_id: block };

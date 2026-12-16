@@ -6,8 +6,10 @@ import { rex, type Session } from "./rex";
 import { settings, setSetting } from "./settings.svelte";
 import { projects } from "./projects/registry.svelte";
 import { joinPath } from "./projects/paths";
+import { pickNew, programsIn, startStandIn } from "./autotestAgent";
 import type { CtxP } from "./autotestP";
 import { invoke } from "@tauri-apps/api/core";
+import { windowKind } from "./progKinds.svelte";
 
 type Out = Record<string, any>;
 const S = "local";
@@ -80,7 +82,7 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     row("p-alpha")!.querySelector<HTMLElement>("[data-new-session]")!.click();
     {
       const nm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New session"]'), 5000);
-      [...(nm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Main checkout · Terminal")?.click();
+      pickNew(nm, "main", "terminal");
     }
     await until(() => label(c) === "p-alpha-2", 10000);
     check(r, "new session in the project", label(c) === "p-alpha-2" && c.current()?.session_id !== first, label(c));
@@ -125,6 +127,38 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     check(r, "a tab row shows its program's status", tabDot === "waiting", tabDot);
     check(r, "the other tab row shows none", !srow2().querySelector(`.tabs-list button.tab:not([data-window="${w0}"]) [data-status]`));
     check(r, "no status on the tab strip", !document.querySelector(".tab-label [data-status]"));
+    // The agent's mark in its own color, on the tab strip and on the tab's row in the sidebar.
+    const marks = () => [`.tabs [data-id="${w0}"] .tab-label .ki`, `.tabs-list [data-window="${w0}"] .ki`].map((q) => {
+      const e = document.querySelector<HTMLElement>(q);
+      return e ? `${e.dataset.kind} ${getComputedStyle(e).color}` : "none";
+    });
+    const both = (m: string[], kind: string) => m[0] === m[1] && m[0].startsWith(`${kind} `);
+    const mClaude = (await until(() => both(marks(), "claude"), 5000), await new Promise((res) => setTimeout(res, 400)), marks());
+    check(r, "Claude's mark on the tab and on its sidebar row", both(mClaude, "claude") && mClaude[0].endsWith("rgb(217, 119, 87)"), mClaude);
+    if (b0) {
+      const other = c.view()?.windows?.[1]?.focused_block_id;
+      const split = { window_id: "w", focused_block_id: other, layers: [{ blocks: [{ block_id: other }, { block_id: b0 }] }] } as any;
+      check(r, "a tab with a shell in front and Claude beside it: Claude's mark", !!other && windowKind(S, sid2, split).brand === "claude");
+      const say = (app: string) => rex.call(S, "com.superlogical.terminal.write", { session_id: sid2, block_id: b0, args: { data: `$e=[char]27; Write-Host -NoNewline ($e+']7501;state=blocked:app=${app}'+$e+'\\')\r` } });
+      await say("codex");
+      const mCodex = (await until(() => both(marks(), "codex"), 8000), await new Promise((res) => setTimeout(res, 400)), marks());
+      // Black or white with the theme: the text color.
+      const probe = document.body.appendChild(Object.assign(document.createElement("i"), { style: "color:var(--text-1)" }));
+      const ink = getComputedStyle(probe).color;
+      probe.remove();
+      check(r, "Codex's mark on the tab and on its sidebar row", both(mCodex, "codex") && mCodex[0] === `codex ${ink}`, { mCodex, ink });
+      await say("claude");
+      await until(() => both(marks(), "claude"), 8000);
+      // Another agent in the session's other tab: each tab shows its own, the session's row none.
+      const w1 = c.view()?.windows?.[1]?.window_id;
+      await rex.call(S, "com.superlogical.terminal.write", { session_id: sid2, block_id: other, args: { data: "$e=[char]27; Write-Host -NoNewline ($e+']7501;state=done:app=codex'+$e+'\\')\r" } });
+      const at = (q: string) => document.querySelector<HTMLElement>(q)?.dataset.kind;
+      const each = () => [w0, w1].flatMap((w) => [at(`.tabs [data-id="${w}"] .tab-label .ki`), at(`.tabs-list [data-window="${w}"] .ki`)]).join();
+      await until(() => each() === "claude,claude,codex,codex", 8000);
+      check(r, "a Claude tab and a Codex tab in one session: each shows its own mark, in both places", each() === "claude,claude,codex,codex", each());
+      const sessRow = srow2().querySelector(".one button.sess");
+      check(r, "the session's row has a plain icon, no agent's", !!sessRow?.querySelector("svg") && !sessRow.querySelector("[data-kind]"), sessRow?.innerHTML.slice(0, 300));
+    }
     // A tab row's menu (right-click) and the middle button closing it; a session row's menu.
     const ctx = (el: Element | null | undefined) => {
       const b = el?.getBoundingClientRect();
@@ -162,8 +196,8 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     {
       const tm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New tab"]'), 5000);
       const items = [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].map((x) => x.textContent?.trim());
-      check(r, "New tab row: the menu, current folder with Terminal or Claude (no worktree outside a repository)", items.join("|") === "Current folder · Terminal|Current folder · Claude", items);
-      [...(tm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Current folder · Terminal")?.click();
+      check(r, "New tab row: the menu, Terminal, Claude or Codex (no worktree outside a repository)", programsIn(tm) === "Terminal|Claude|Codex" && !!tm?.querySelector<HTMLButtonElement>('[data-new-where="worktree"]')?.disabled, items);
+      pickNew(tm, "here", "terminal");
     }
     await until(() => (c.view()?.windows?.length ?? 0) === nTabs + 1, 8000);
     check(r, "…which adds a tab to that session", (c.view()?.windows?.length ?? 0) === nTabs + 1 && c.current()?.session_id === sid2, c.view()?.windows?.length);
@@ -238,9 +272,24 @@ export async function autotestPG(name: string, out: Out, c: CtxP) {
     check(r, "no second New session control in the list", !row("p-alpha")?.querySelector("[data-new-session-row]"));
     row("p-alpha")?.querySelector<HTMLElement>("[data-new-session]")?.click();
     const nm = await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New session"]'), 5000);
-    [...(nm?.querySelectorAll<HTMLElement>("[role=menuitem]") ?? [])].find((x) => x.textContent?.trim() === "Main checkout · Terminal")?.click();
+    pickNew(nm, "main", "terminal");
     await until(() => label(c) === "p-alpha-3", 10000);
     check(r, "…which makes one", label(c) === "p-alpha-3", label(c));
+
+    // Claude from the + of a project with a saved layout: typed into the layout's shell.
+    await c.openProject(S, path("p-beta"));
+    await c.saveLayout();
+    const pb = projects.list.find((p) => p.name === "p-beta")!;
+    const typed = await startStandIn(
+      S,
+      async () => {
+        row("p-beta")?.querySelector<HTMLElement>("[data-new-session]")?.click();
+        pickNew(await until(() => document.querySelector<HTMLElement>('[role=menu][aria-label="New session"]'), 5000), "main", "claude");
+      },
+      /PS [^\n]*> *\s*$/,
+    );
+    check(r, "Claude in a project with a saved layout: typed into its shell", !!pb.layout && !typed.command && typed.typed.length === 2 && typed.typed[1] === "\r" && !!typed.after, typed);
+    delete pb.layout;
 
     // Menus: compact, at the pointer for a right-click, inside the window.
     const prow = btn("p-beta");

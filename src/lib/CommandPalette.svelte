@@ -55,6 +55,7 @@
   import { onMount, tick } from "svelte";
   import { rex } from "./rex";
   import { procs } from "./procinfo.svelte";
+  import { OPEN_ACTIONS } from "./openRequest";
 
   type Props = {
     server: string | null;
@@ -112,7 +113,9 @@
       keymap = await rex.call(server, "client.keymap", {
         actions: actions
           .filter((a) => !seen.has(a.name) && seen.add(a.name))
-          .map((a) => ({ name: a.name, kind: "client", title: a.title, category: a.category, keywords: a.keywords })),
+          .map((a) => ({ name: a.name, kind: "client", title: a.title, category: a.category, keywords: a.keywords }))
+          // Done for other clients (rex open), not from the palette: OpenRequests.svelte.
+          .concat(OPEN_ACTIONS.some((n) => seen.has(n)) ? [] : OPEN_ACTIONS.map((name) => ({ name, kind: "client", title: "Open URL or file", category: "Client", keywords: "rex open" }))),
       });
       loadedFor = key;
     } catch (e) {
