@@ -157,6 +157,8 @@ export async function autotestH(name: string, c: HCtx) {
       W.__rexClipboard = "echo pasted-ok";
       kd({ key: "Insert", code: "Insert", shiftKey: true });
       ok("clip: Shift+Insert pastes", await until(() => lastLine().includes("echo pasted-ok"), 3000));
+      // The menu offers Copy only with a selection (Ctrl+Insert above cleared it).
+      term.selectAll();
       const hostEl = document.querySelector<HTMLElement>(`.pane[data-block="${fb}"] .xterm-host`);
       hostEl?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 300, clientY: 200 }));
       await sleep(200);
@@ -166,6 +168,7 @@ export async function autotestH(name: string, c: HCtx) {
       menu?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
       await sleep(200);
       ok("clip: menu closes", !document.querySelector('[role="menu"][aria-label="Terminal"]'));
+      term.clearSelection();
       setSetting("terminal.warnMultilinePaste", true);
       W.__rexClipboard = "echo one\necho two\n";
       kd({ key: "v", code: "KeyV", ctrlKey: true });
