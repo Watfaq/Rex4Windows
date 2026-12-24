@@ -213,11 +213,23 @@ impl Server {
             let attached: Vec<String> = self.attached.lock().unwrap().iter().cloned().collect();
             for sid in attached {
                 if c.call("session.attach", json!({"session_id": sid})).await.is_err() {
+                    // A connection that ended says nothing about the session: keep it for the next try.
+                    if c.is_closed() {
+                        return Err(anyhow!("the connection ended while attaching sessions"));
+                    }
                     self.attached.lock().unwrap().remove(&sid);
                 }
             }
         }
-        *self.control.lock().unwrap() = Some(c.clone());
+        {
+            // The connection may have ended while attaching: its on_close has then run, or runs
+            // once this lock is free. Storing it would leave a dead connection marked connected.
+            let mut slot = self.control.lock().unwrap();
+            if c.is_closed() {
+                return Err(anyhow!("the connection ended while connecting"));
+            }
+            *slot = Some(c.clone());
+        }
         let reconnect = self.generation.load(Ordering::SeqCst) > 1;
         self.set_status("connected", None, Some(resumed || !reconnect));
         Ok(c)
