@@ -377,6 +377,8 @@
     if (!owner) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
+      // After the pane is gone its props follow the page, whose session may be gone too.
+      if (disposed) return;
       invoke("rex_resize", { ...ids(), cols, rows }).catch((e) => console.warn("resize", e));
     }, 60);
   }
@@ -529,6 +531,7 @@
 
     return () => {
       disposed = true;
+      clearTimeout(resizeTimer);
       ro.disconnect();
       unwatch();
       invoke("rex_close_terminal", ids());
