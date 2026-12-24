@@ -1,6 +1,6 @@
 param(
   [string]$Scenario = "u-all",
-  [string]$Exe = "C:\Projects\Rex4Windows\src-tauri\target\debug\rex4windows.exe",
+  [string]$Exe = "$PSScriptRoot\..\src-tauri\target\debug\rex4windows.exe",
   [string]$Shot = "",
   [int]$TimeoutSec = 240
 )

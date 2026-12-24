@@ -1365,7 +1365,7 @@
       return;
     }
     if (name === "fe-all") {
-      await autotestV(name, report, { openProject, sleep, setSide: async (t) => ((side = t), await tick()) }).catch((e) => (report.error = ``));
+      await autotestV(name, report, { openProject, sleep, setSide: async (t) => ((side = t), await tick()) }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
     }
@@ -1443,7 +1443,7 @@
         openProject, sleep, current: () => current, sessions: () => sessions,
         setSide: async (t) => ((side = t), await tick()),
         openChanges: async (server, path) => (showFiles({ server, path, changes: true }), (side = "files"), await tick()),
-      }).catch((e) => (report.error = ``));
+      }).catch((e) => (report.error = `${e}`));
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;
     }
@@ -1537,7 +1537,7 @@
     }
     await newSession("local", "rex4windows-autotest");
     if (name === "lk-all") {
-      await autotestL(name, report, { block: () => activeWindow?.focused_block_id, sleep }).catch((e) => (report.error = ``));
+      await autotestL(name, report, { block: () => activeWindow?.focused_block_id, sleep }).catch((e) => (report.error = `${e}`));
       await rex.call("local", "session.destroy", { session_id: current?.session_id }).catch(() => {});
       await invoke("rex_autotest_report", { report: JSON.parse(JSON.stringify(report)) });
       return;

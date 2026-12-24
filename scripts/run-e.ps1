@@ -1,6 +1,6 @@
 param(
   [string]$Scenario = "e-kinds",
-  [string]$Exe = "C:\Projects\Rex4Windows\src-tauri\target\debug\rex4windows.exe",
+  [string]$Exe = "$PSScriptRoot\..\src-tauri\target\debug\rex4windows.exe",
   [int]$TimeoutSec = 240
 )
 # One hidden run of an e-* self-test (src/lib/autotestE.ts) against a throwaway
