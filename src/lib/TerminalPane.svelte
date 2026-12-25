@@ -20,6 +20,7 @@
   import { secretInput } from "./inputGuard";
   import * as pool from "./webglPool";
   import Menu, { type MenuItem } from "./ui/Menu.svelte";
+  import { procs } from "./procinfo.svelte";
 
   type Props = {
     server: string;
@@ -50,6 +51,11 @@
   let owner = true;
   let open = false;
   let disposed = false;
+  /** From opening until the server's screen is drawn: the redraw is laid out for the size the
+   * server's terminal has (its cursor is a row counted from the top), so the pane takes that size
+   * for it and neither fits nor sends a size until it is drawn. */
+  let holding = true;
+  let holdTimer: ReturnType<typeof setTimeout> | undefined;
   /** Colors the server reports for this terminal (used with terminal.serverColors). */
   let serverColors = $state<{ foreground?: string; background?: string; cursor?: string }>({});
   const colors = $derived.by(() => {
@@ -77,11 +83,34 @@
     return c.startsWith("#") ? c : `#${c}`;
   }
 
+  /** Rex on Windows runs programs in ConPTY, which adds rows at the bottom when a terminal grows,
+   * as the server's own terminal does. xterm.js would bring scrollback back down instead, and the
+   * prompt ConPTY then draws at its row lands rows away from the one shown here. */
+  const CONPTY = { backend: "conpty", buildNumber: 21376 } as const; // 21376+: reflow stays on, as on the server
+
+  /** The stream's start, before the screen: the server's size, and whether a redraw follows. */
+  type StreamStart = { cols: number; rows: number; redraw: boolean };
+
   async function start() {
     if (disposed) return;
-    const onOutput = new Channel<ArrayBuffer | number[]>();
-    onOutput.onmessage = (buf) => {
-      term.write(buf instanceof ArrayBuffer ? new Uint8Array(buf) : Uint8Array.from(buf));
+    holding = true;
+    clearTimeout(holdTimer);
+    if ((await procs.platformReady(server)).startsWith("windows")) term.options.windowsPty = CONPTY;
+    if (disposed) return;
+    const onOutput = new Channel<ArrayBuffer | number[] | StreamStart>();
+    let redraw = false;
+    onOutput.onmessage = (m) => {
+      if (!(m instanceof ArrayBuffer) && !Array.isArray(m)) {
+        if (!m.redraw) return settle();
+        holding = true;
+        if (m.cols > 0 && m.rows > 0) term.resize(m.cols, m.rows);
+        redraw = true;
+        return;
+      }
+      const bytes = m instanceof ArrayBuffer ? new Uint8Array(m) : Uint8Array.from(m);
+      if (!redraw) return term.write(bytes);
+      redraw = false;
+      term.write(bytes, settle);
     };
     const onMeta = new Channel<any>();
     onMeta.onmessage = (m) => {
@@ -132,6 +161,17 @@
     });
     open = true;
     notice = "";
+    // In case the stream never says its size (it always starts with one): don't hold for ever.
+    holdTimer = setTimeout(settle, 10000);
+  }
+
+  /** The server's screen is drawn (or isn't coming): fit the pane, and send its size. */
+  function settle() {
+    clearTimeout(holdTimer);
+    if (!holding || disposed) return;
+    holding = false;
+    refit();
+    reassert();
   }
 
   let retries = 0;
@@ -150,6 +190,7 @@
   export function reopen() {
     invoke("rex_close_terminal", ids());
     open = false;
+    holding = true;
     term?.reset();
     retry();
   }
@@ -175,7 +216,7 @@
   // would take the block from each other forever.
   const laidOut = () => host.clientWidth > 0 && host.clientHeight > 0;
   function refit() {
-    if (owner && laidOut()) fit.fit();
+    if (owner && !holding && laidOut()) fit.fit();
   }
   let reassertTimer: ReturnType<typeof setTimeout> | undefined;
   let reassertTake = false;
@@ -187,7 +228,7 @@
     reassertTimer = setTimeout(() => {
       const take = reassertTake;
       reassertTake = false;
-      if (disposed || !open || !laidOut()) return;
+      if (disposed || !open || holding || !laidOut()) return;
       if (!owner) {
         if (take && visible) takeOver().catch((e) => console.warn("take over", e));
         return;
@@ -374,7 +415,7 @@
 
   let resizeTimer: ReturnType<typeof setTimeout> | undefined;
   function sendResize(cols: number, rows: number) {
-    if (!owner) return;
+    if (!owner || holding) return;
     clearTimeout(resizeTimer);
     resizeTimer = setTimeout(() => {
       invoke("rex_resize", { ...ids(), cols, rows }).catch((e) => console.warn("resize", e));

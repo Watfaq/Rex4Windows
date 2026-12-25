@@ -437,9 +437,42 @@ pub fn initial_screen_args() -> Value {
     })
 }
 
+/// The screen and scrollback from `terminal.format` (vt), to draw in place of a
+/// skipped snapshot (RIS first, so it starts from a clean terminal); `None` if it
+/// can't be read. Says `snapshot_skipped` on the meta channel either way.
+async fn redraw_screen(
+    server: &Arc<Server>,
+    session_id: &str,
+    block_id: &str,
+    skipped: usize,
+    on_meta: &Channel<Value>,
+) -> Option<Vec<u8>> {
+    let r = match server.control().await {
+        Ok(c) => c.block_call("com.superlogical.terminal.format", session_id, block_id, initial_screen_args()).await,
+        Err(e) => Err(e),
+    };
+    let _ = on_meta.send(json!({
+        "type": "snapshot_skipped",
+        "bytes": skipped,
+        "format_error": r.as_ref().err().map(|e| format!("{e:#}")),
+    }));
+    let content = r.ok()?["content"].as_str()?.to_string();
+    let mut b = b"\x1bc".to_vec();
+    b.extend_from_slice(content.as_bytes());
+    Some(b)
+}
+
 /// Forward stream events to the webview. When the Ghostty snapshot has been
 /// skipped, draw the screen and scrollback from `terminal.format` (vt) first;
 /// output that arrives meanwhile waits in the channel, so order is kept.
+///
+/// That redraw is laid out for the size the server's terminal has: its cursor
+/// is a row counted from the top of that screen. Written into a pane of another
+/// height, the cursor lands rows away from the prompt, and the shell's next
+/// redraw (PSReadLine, ConPTY) goes over the output. So the pane is told the
+/// size first, from the stream's first message (a `resize`), as JSON on the
+/// output channel: `{"cols", "rows", "redraw"}`, `redraw` true when the redraw
+/// follows. The pane writes it at that size and only then fits itself again.
 async fn pump_terminal(
     server: Arc<Server>,
     session_id: String,
@@ -450,7 +483,7 @@ async fn pump_terminal(
 ) {
     // Dev aid: REX4W_DUMP=<file> records every byte sent to xterm.
     let dump = std::env::var_os("REX4W_DUMP");
-    let output = move |b: Vec<u8>| {
+    let output = |b: Vec<u8>| {
         if let Some(p) = &dump {
             use std::io::Write;
             if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(p) {
@@ -459,30 +492,28 @@ async fn pump_terminal(
         }
         let _ = on_output.send(InvokeResponseBody::Raw(b));
     };
+    let mut skipped = None;
+    let mut started = false;
     while let Some(ev) = rx.recv().await {
         match ev {
-            DataEvent::SnapshotSkipped(bytes) => {
-                let r = match server.control().await {
-                    Ok(c) => {
-                        c.block_call("com.superlogical.terminal.format", &session_id, &block_id, initial_screen_args())
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                let _ = on_meta.send(json!({
-                    "type": "snapshot_skipped",
-                    "bytes": bytes,
-                    "format_error": r.as_ref().err().map(|e| format!("{e:#}")),
-                }));
-                if let Some(content) = r.ok().as_ref().and_then(|v| v["content"].as_str()) {
-                    // RIS first, so the redraw starts from a clean terminal.
-                    let mut b = b"\x1bc".to_vec();
-                    b.extend_from_slice(content.as_bytes());
-                    output(b);
-                }
-            }
+            // Drawn with the stream's first message, which comes right after it.
+            DataEvent::SnapshotSkipped(bytes) => skipped = Some(bytes),
             DataEvent::Output(b) => output(b),
             DataEvent::Rex(v) => {
+                if !started {
+                    started = true;
+                    let redraw = match skipped.take() {
+                        Some(bytes) => redraw_screen(&server, &session_id, &block_id, bytes, &on_meta).await,
+                        None => None,
+                    };
+                    if v["type"] == "resize" {
+                        let start = json!({"cols": v["cols"], "rows": v["rows"], "redraw": redraw.is_some()});
+                        let _ = on_output.send(InvokeResponseBody::Json(start.to_string()));
+                    }
+                    if let Some(b) = redraw {
+                        output(b);
+                    }
+                }
                 let _ = on_meta.send(v);
             }
             DataEvent::Reconnecting(reason) => {
