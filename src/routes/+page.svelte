@@ -1560,6 +1560,36 @@
       await invoke("rex_autotest_report", { report });
       return;
     }
+    if (name === "big-history") {
+      // A pane with more on its screen and in its history than one terminal.format reply holds
+      // (1 MiB) comes back with all of it when it opens again (the server forgets this client).
+      await sleep(2500);
+      const b = activeWindow?.focused_block_id!;
+      const sid = current!.session_id;
+      const cmd = `1..15000 | % { "$([char]27)[3$($_ % 7 + 1)mbig-line $_ $('x' * 70)$([char]27)[0m" }; 'big-' + 'done'`;
+      await invoke("rex_input", { server: "local", sessionId: sid, blockId: b, items: [{ write: cmd + "\r" }] });
+      const has = (s: string) => {
+        const buf = (window as any).__rexTerms?.[b]?.buffer.active;
+        for (let i = (buf?.length ?? 0) - 1; i >= 0; i--) if (buf.getLine(i)?.translateToString(true).includes(s)) return true;
+        return false;
+      };
+      for (let i = 0; i < 240 && !has("big-done"); i++) await sleep(500);
+      report.printed = has("big-done");
+      // The server's redraw doesn't fit one reply: what the pane gets has to come in parts.
+      report.oneReply = await rex
+        .call("local", "com.superlogical.terminal.format", { session_id: sid, block_id: b, args: { format: "vt", extra_cursor: true } })
+        .then((r: any) => `fits: ${r.content?.length} chars`, (e) => `${e}`);
+      await rex.sever("local", true);
+      await sleep(4000);
+      for (let i = 0; i < 40 && !has("big-done"); i++) await sleep(500);
+      report.afterReopen = screenOf(b);
+      // The pane keeps 10000 lines: the last of them, and the screen, are back.
+      report.back = { done: has("big-done"), last: has("big-line 15000 x"), earlier: has("big-line 7000 x") };
+      report.pass = report.printed === true && Object.values(report.back as object).every(Boolean);
+      await rex.call("local", "session.destroy", { session_id: sid }).catch(() => {});
+      await invoke("rex_autotest_report", { report });
+      return;
+    }
     await sleep(1500);
     const first = activeWindow?.focused_block_id!;
     // Type through the real key path: synthetic key events on xterm's textarea.

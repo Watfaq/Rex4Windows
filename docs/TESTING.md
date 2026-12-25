@@ -20,6 +20,7 @@ cargo run --example keys                # client.key + paste
 - `reconnect`: drop the connections and resume
 - `fresh`: drop and forget the client (re-attach path)
 - `wsl`: a WSL shell tab
+- `big-history`: a pane with more on its screen and in its history than one `terminal.format` reply holds (1 MiB; 15000 colored lines) opens again with all of it after the server forgets the client (as `fresh`): the screen, the last lines and lines 8000 back
 - `remote:<address>`: adds the address as a server, makes a session, types, destroys it, removes the server (tested with `ssh://user@host` against a Linux box running rex 1.0.1)
 - `remote`: same against a throwaway local server, which does not touch the real one:
 
