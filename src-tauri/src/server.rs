@@ -12,7 +12,7 @@
 use crate::rex::control::Control;
 use crate::rex::data::{self, DataEvent};
 use crate::rex::transport::Endpoint;
-use anyhow::{Result, anyhow};
+use anyhow::{Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -437,6 +437,44 @@ pub fn initial_screen_args() -> Value {
     })
 }
 
+/// The most text a `terminal.format` or `blob_read` reply holds (960 KiB, counted
+/// as JSON).
+const PART_BYTES: usize = 983040;
+/// Parts read at most for one screen (about 60 MiB).
+const MAX_PARTS: usize = 64;
+
+/// A whole `terminal.format` result. One reply holds at most 960 KiB, and asked
+/// for in one reply a larger screen and scrollback fails with too_large, so it is
+/// asked for in parts: the rest is read with `blob_read` from where the text so
+/// far ends, until `eof`. `call(method, args)` calls a method of the terminal.
+async fn format_in_parts<F, Fut>(mut call: F, mut args: Value) -> Result<String>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    args["max_bytes"] = json!(PART_BYTES);
+    let first = call("com.superlogical.terminal.format", args).await?;
+    let mut text = first["content"].as_str().unwrap_or_default().to_string();
+    // An id names the rest; a reply without one holds it all (older servers send no eof).
+    let id = first["id"].clone();
+    if first["eof"] == true || id.is_null() || id == 0 {
+        return Ok(text);
+    }
+    for _ in 0..MAX_PARTS {
+        let args = json!({"id": id, "offset": text.len(), "max_bytes": PART_BYTES});
+        let part = call("com.superlogical.terminal.blob_read", args).await?;
+        let data = part["data"].as_str().unwrap_or_default();
+        text.push_str(data);
+        if part["eof"] == true {
+            return Ok(text);
+        }
+        if data.is_empty() {
+            bail!("blob_read gave nothing at {} bytes, before the end", text.len());
+        }
+    }
+    bail!("the screen is larger than {MAX_PARTS} parts of {PART_BYTES} bytes")
+}
+
 /// The screen and scrollback from `terminal.format` (vt), to draw in place of a
 /// skipped snapshot (RIS first, so it starts from a clean terminal); `None` if it
 /// can't be read. Says `snapshot_skipped` on the meta channel either way.
@@ -448,7 +486,7 @@ async fn redraw_screen(
     on_meta: &Channel<Value>,
 ) -> Option<Vec<u8>> {
     let r = match server.control().await {
-        Ok(c) => c.block_call("com.superlogical.terminal.format", session_id, block_id, initial_screen_args()).await,
+        Ok(c) => format_in_parts(|m, a| c.block_call(m, session_id, block_id, a), initial_screen_args()).await,
         Err(e) => Err(e),
     };
     let _ = on_meta.send(json!({
@@ -456,7 +494,7 @@ async fn redraw_screen(
         "bytes": skipped,
         "format_error": r.as_ref().err().map(|e| format!("{e:#}")),
     }));
-    let content = r.ok()?["content"].as_str()?.to_string();
+    let content = r.ok()?;
     let mut b = b"\x1bc".to_vec();
     b.extend_from_slice(content.as_bytes());
     Some(b)
@@ -526,5 +564,103 @@ async fn pump_terminal(
                 let _ = on_meta.send(json!({"type": "closed", "reason": reason}));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    /// The calls a test terminal got.
+    type Calls = Rc<RefCell<Vec<Value>>>;
+
+    /// A terminal whose format result is `text`, given `part` bytes at a time (at a
+    /// character boundary, as the server does). `eof`: whether blob_read sends eof.
+    /// Every call is noted.
+    fn terminal(
+        text: &str,
+        part: usize,
+        eof: bool,
+    ) -> (impl FnMut(&'static str, Value) -> std::future::Ready<Result<Value>>, Calls) {
+        let calls = Calls::default();
+        let seen = calls.clone();
+        let text = text.to_string();
+        let cut = move |from: usize| {
+            let mut to = (from + part).min(text.len());
+            while !text.is_char_boundary(to) {
+                to -= 1;
+            }
+            (text[from..to].to_string(), to == text.len())
+        };
+        let call = move |method: &'static str, args: Value| {
+            seen.borrow_mut().push(json!({"method": method, "args": args}));
+            let r = match method {
+                "com.superlogical.terminal.format" => {
+                    let (content, all) = cut(0);
+                    if all { json!({"content": content}) } else { json!({"content": content, "id": 7}) }
+                }
+                _ => {
+                    assert_eq!(args["id"], 7);
+                    let (data, end) = cut(args["offset"].as_u64().unwrap() as usize);
+                    if eof { json!({"data": data, "eof": end}) } else { json!({"data": data}) }
+                }
+            };
+            std::future::ready(Ok(r))
+        };
+        (call, calls)
+    }
+
+    #[tokio::test]
+    async fn a_small_screen_comes_in_one_reply() {
+        let (call, calls) = terminal("\x1b[31mred\x1b[0m\r\n$ ", 100, true);
+        assert_eq!(format_in_parts(call, initial_screen_args()).await.unwrap(), "\x1b[31mred\x1b[0m\r\n$ ");
+        let calls = calls.borrow();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["args"]["format"], "vt");
+        assert_eq!(calls[0]["args"]["max_bytes"], PART_BYTES);
+    }
+
+    #[tokio::test]
+    async fn a_large_screen_is_read_in_parts_from_where_it_ends() {
+        // Two-byte characters, so offsets must count bytes, not characters.
+        let text = "é line\r\n".repeat(500);
+        let (call, calls) = terminal(&text, 999, true);
+        assert_eq!(format_in_parts(call, initial_screen_args()).await.unwrap(), text);
+        let calls = calls.borrow();
+        assert!(calls.len() > 4, "{} calls", calls.len());
+        let mut at = 0;
+        for c in &calls[1..] {
+            assert_eq!(c["method"], "com.superlogical.terminal.blob_read");
+            assert!(c["args"]["offset"].as_u64().unwrap() > at, "offsets move on");
+            at = c["args"]["offset"].as_u64().unwrap();
+            assert!(text.is_char_boundary(at as usize));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_empty_part_before_the_end_is_an_error() {
+        // blob_read always says eof; without it an empty part would be read again for ever. Cut
+        // short, the redraw would lack the screen and its cursor, so nothing is drawn instead.
+        let text = "x".repeat(5000);
+        let (call, _) = terminal(&text, 1000, false);
+        let e = format_in_parts(call, initial_screen_args()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("gave nothing"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn an_endless_result_stops() {
+        let mut n = 0;
+        let call = |method: &'static str, _: Value| {
+            n += 1;
+            std::future::ready(Ok(if method.ends_with("format") {
+                json!({"content": "x", "id": 7})
+            } else {
+                json!({"data": "x"})
+            }))
+        };
+        assert!(format_in_parts(call, initial_screen_args()).await.is_err());
+        assert_eq!(n, MAX_PARTS + 1);
     }
 }
