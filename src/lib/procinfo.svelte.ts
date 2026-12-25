@@ -152,6 +152,13 @@ class ProcStore {
     return this.platform[server] ?? "";
   }
 
+  /** The same once read ("" if it can't be). */
+  async platformReady(server: string): Promise<string> {
+    this.loadPlatform(server);
+    await this.versions.get(server);
+    return this.platform[server] ?? "";
+  }
+
   /** Read a block's processes once (events keep it fresh afterwards). */
   ensure(server: string, session: string, block: string) {
     const key = k(server, session, block);
