@@ -69,7 +69,7 @@ Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$t\*" } | Stop-Process -Force -ErrorAction SilentlyContinue
 $after = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "$($_.Id) $($_.ProcessName) $($_.Path)" }
-"new visible windows: " + (@(Compare-Object $before $after | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject | Where-Object { $_ -notmatch "^$($p.Id) " }) -join ', ')
+"new visible windows: " + (@(Compare-Object @($before) @($after) | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject | Where-Object { $_ -notmatch "^$($p.Id) " }) -join ', ')
 Get-Content $out | Select-String '"name":"u-' | ForEach-Object { $_.Line }
 Get-Content $err -ErrorAction SilentlyContinue | Select-String -Pattern 'panic|error' | Select-Object -First 5 | ForEach-Object { "stderr: $($_.Line)" }
 Start-Sleep -Milliseconds 500

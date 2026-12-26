@@ -45,7 +45,7 @@ Stop-Process -Id $srv.Id -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 800
 if ($Scenario -eq "e-copy") { if ($null -ne $clipSaved) { Set-Clipboard -Value $clipSaved } else { Set-Clipboard -Value $null } }
 $after = Get-Process | Where-Object { $_.MainWindowHandle -ne 0 } | ForEach-Object { "$($_.Id) $($_.ProcessName) $($_.Path)" }
-"new visible windows: " + (@(Compare-Object $before $after | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject | Where-Object { $_ -notmatch "^$($p.Id) " }) -join ', ')
+"new visible windows: " + (@(Compare-Object @($before) @($after) | Where-Object SideIndicator -eq '=>' | ForEach-Object InputObject | Where-Object { $_ -notmatch "^$($p.Id) " }) -join ', ')
 Get-Content $out | Select-String 'AUTOTEST ' | ForEach-Object { $_.Line }
 Get-Content $err -ErrorAction SilentlyContinue | Select-String -Pattern 'panic|error' | Select-Object -First 5 | ForEach-Object { "stderr: $($_.Line)" }
 # A killed app can't remove its WSL test socket.
