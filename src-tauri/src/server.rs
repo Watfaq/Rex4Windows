@@ -442,12 +442,35 @@ pub fn initial_screen_args() -> Value {
 const PART_BYTES: usize = 983040;
 /// Parts read at most for one screen (about 60 MiB).
 const MAX_PARTS: usize = 64;
+/// Times a screen is read from the start when the server no longer has its result.
+const FORMAT_TRIES: u32 = 3;
 
 /// A whole `terminal.format` result. One reply holds at most 960 KiB, and asked
 /// for in one reply a larger screen and scrollback fails with too_large, so it is
 /// asked for in parts: the rest is read with `blob_read` from where the text so
 /// far ends, until `eof`. `call(method, args)` calls a method of the terminal.
-async fn format_in_parts<F, Fut>(mut call: F, mut args: Value) -> Result<String>
+///
+/// The server keeps only its latest few results, so with many panes read at once
+/// (a reconnect, a window made wider) one can be gone before its rest is read:
+/// `blob_read` fails with not_found. The screen is read again from the start then.
+async fn format_in_parts<F, Fut>(mut call: F, args: Value) -> Result<String>
+where
+    F: FnMut(&'static str, Value) -> Fut,
+    Fut: std::future::Future<Output = Result<Value>>,
+{
+    let mut tries = 0;
+    loop {
+        tries += 1;
+        match format_once(&mut call, args.clone()).await {
+            Err(e) if tries < FORMAT_TRIES && format!("{e:#}").contains("blob_read failed: not_found (") => {
+                tokio::time::sleep(Duration::from_millis(50 * tries as u64)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+async fn format_once<F, Fut>(call: &mut F, mut args: Value) -> Result<String>
 where
     F: FnMut(&'static str, Value) -> Fut,
     Fut: std::future::Future<Output = Result<Value>>,
@@ -647,6 +670,39 @@ mod tests {
         let (call, _) = terminal(&text, 1000, false);
         let e = format_in_parts(call, initial_screen_args()).await.unwrap_err();
         assert!(format!("{e:#}").contains("gave nothing"), "{e:#}");
+    }
+
+    #[tokio::test]
+    async fn a_result_the_server_no_longer_has_is_read_again() {
+        // The server keeps only its latest few results: other panes' reads pushed this one out.
+        let text = "y".repeat(3000);
+        let (mut inner, _) = terminal(&text, 1000, true);
+        let mut gone = 1;
+        let call = move |method: &'static str, args: Value| {
+            if method.ends_with("blob_read") && gone > 0 {
+                gone -= 1;
+                let e = anyhow!("not_found (404): no result 7").context("com.superlogical.terminal.blob_read failed");
+                return std::future::ready(Err(e));
+            }
+            inner(method, args)
+        };
+        assert_eq!(format_in_parts(call, initial_screen_args()).await.unwrap(), text);
+    }
+
+    #[tokio::test]
+    async fn a_result_gone_every_time_fails() {
+        let mut formats = 0;
+        let call = |method: &'static str, _: Value| {
+            std::future::ready(if method.ends_with("format") {
+                formats += 1;
+                Ok(json!({"content": "x", "id": 7}))
+            } else {
+                Err(anyhow!("not_found (404): no result 7").context("com.superlogical.terminal.blob_read failed"))
+            })
+        };
+        let e = format_in_parts(call, initial_screen_args()).await.unwrap_err();
+        assert!(format!("{e:#}").contains("not_found"), "{e:#}");
+        assert_eq!(formats, FORMAT_TRIES);
     }
 
     #[tokio::test]
