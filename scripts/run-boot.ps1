@@ -11,6 +11,8 @@ param(
 # Against a throwaway server (pipe rex4w-test-boot) with four sessions, a temp server list
 # and project registry; the profile is a copy. Never touches the user's servers or sessions.
 $ErrorActionPreference = "Stop"
+# The app's WebView2 profile is then this folder, in full: Renderer finds this run's processes by it.
+if ($Profile) { $Profile = (Resolve-Path $Profile).Path.TrimEnd('\') }
 $t = "$env:TEMP\rex4w-test-boot"
 Remove-Item -Recurse -Force $t -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force "$t\state", "$t\logs" | Out-Null
@@ -40,7 +42,7 @@ Remove-Item Env:REX4W_AUTOTEST, Env:REX_PIPE, Env:REX4W_AUTOTEST_PROFILE, Env:RE
 function Renderer {
   # WebView2 may start its browser process outside the app's process tree (newer runtimes
   # parent it to explorer.exe), so find this run's processes by their profile folder.
-  $tag = [regex]::Escape("x_boot-$($p.Id)")
+  $tag = [regex]::Escape($(if ($Profile) { $Profile } else { "x_boot-$($p.Id)" }))
   $all = @(Get-CimInstance Win32_Process -Filter "Name='msedgewebview2.exe'")
   $browser = @($all | Where-Object { $_.CommandLine -match $tag -and $_.CommandLine -notmatch "--type=" })
   $ids = @($browser | ForEach-Object ProcessId)
